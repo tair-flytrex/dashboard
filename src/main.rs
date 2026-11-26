@@ -292,7 +292,7 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool
     let mut title = vec![Span::styled(format!(" Today · {} ", strftime("%a %-d %b", now)), bold)];
     if let Some(used) = cibus {
         let color = if used { Color::Green } else { Color::Red };
-        title.push(Span::styled("cibus$ ", bold.fg(color)));
+        title.push(Span::styled("cibu$ ", bold.fg(color)));
     }
     let block = Block::bordered()
         .title(Line::from(title))
