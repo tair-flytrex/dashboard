@@ -23,7 +23,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers
 use ratatui::layout::{Constraint, Flex, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 // ---------------------------------------------------------------- windows
@@ -270,6 +270,7 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool
 
     // Open windows
     let block = Block::bordered()
+        .border_type(BorderType::Rounded)
         .title(Line::styled(" Open Windows ", bold))
         .title_bottom(Line::styled(" q quit · ? keys ", dim))
         .padding(Padding::horizontal(1));
@@ -295,6 +296,7 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool
         title.push(Span::styled("cibu$ ", bold.fg(color)));
     }
     let block = Block::bordered()
+        .border_type(BorderType::Rounded)
         .title(Line::from(title))
         .title(Line::from(format!(" {} ", strftime("%H:%M:%S", now))).right_aligned())
         .padding(Padding::horizontal(1));
@@ -350,6 +352,7 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool
         Popup::Error(message) => (" Error ", vec![Line::raw(message.as_str())], " any key to close "),
     };
     let block = Block::bordered()
+        .border_type(BorderType::Rounded)
         .title(Line::styled(title, bold))
         .title_bottom(Line::styled(hint, dim))
         .padding(Padding::horizontal(1));
