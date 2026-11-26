@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventStore};
 use objc2_foundation::{NSDate, NSError};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Flex, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
@@ -197,7 +198,49 @@ fn fetch_calendar() -> Calendar {
     })
 }
 
+// ---------------------------------------------------------------- cibus
+
+/// Working days are Sunday through Thursday.
+fn is_working_day(timestamp: i64) -> bool {
+    strftime("%w", timestamp).parse::<u8>().is_ok_and(|day| day <= 4)
+}
+
+fn cibus_file() -> PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".cache/dashboard/cibus-used.txt")
+}
+
+/// True if the file records today's date, i.e. today's cibus was used.
+fn cibus_used_today() -> bool {
+    let today = strftime("%Y-%m-%d", now());
+    std::fs::read_to_string(cibus_file()).is_ok_and(|text| text.trim() == today)
+}
+
+fn mark_cibus_used() -> io::Result<()> {
+    let file = cibus_file();
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, format!("{}\n", strftime("%Y-%m-%d", now())))
+}
+
+/// Forgets today's date, if it is the one recorded.
+fn mark_cibus_unused() -> io::Result<()> {
+    if cibus_used_today() {
+        std::fs::remove_file(cibus_file())?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- tui
+
+enum Popup {
+    None,
+    Keys,
+    /// Asks whether today's cibus was used.
+    Cibus,
+    Error(String),
+}
 
 fn now() -> i64 {
     unsafe { libc::time(std::ptr::null_mut()) }
@@ -215,9 +258,9 @@ fn strftime(format: &str, timestamp: i64) -> String {
     }
 }
 
-/// Draws the windows and calendar panels, with the keys popup on top while
-/// `show_keys` is on.
-fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, show_keys: bool) {
+/// Draws the windows and calendar panels, with any open popup on top.
+/// `cibus` is `None` on non-working days, otherwise whether today's was used.
+fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool>, popup: &Popup) {
     let dim = Style::new().add_modifier(Modifier::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let now = now();
@@ -246,8 +289,13 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, show_keys: bool) {
     frame.render_widget(Paragraph::new(lines).block(block), left);
 
     // Today's calendar events
+    let mut title = vec![Span::styled(format!(" Today · {} ", strftime("%a %-d %b", now)), bold)];
+    if let Some(used) = cibus {
+        let color = if used { Color::Green } else { Color::Red };
+        title.push(Span::styled("cibus$ ", bold.fg(color)));
+    }
     let block = Block::bordered()
-        .title(Line::styled(format!(" Today · {} ", strftime("%a %-d %b", now)), bold))
+        .title(Line::from(title))
         .title(Line::from(format!(" {} ", strftime("%H:%M:%S", now))).right_aligned())
         .padding(Padding::horizontal(1));
     let lines: Vec<Line> = match calendar {
@@ -286,31 +334,38 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, show_keys: bool) {
     };
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), right);
 
-    if show_keys {
-        let lines: Vec<Line> = KEYS
-            .iter()
-            .map(|(keys, action)| {
-                Line::from(vec![Span::styled(format!("{keys:<9}"), bold), Span::raw(*action)])
-            })
-            .collect();
-        let popup = Block::bordered()
-            .title(Line::styled(" Keys ", bold))
-            .title_bottom(Line::styled(" any key to close ", dim))
-            .padding(Padding::horizontal(1));
+    // Popup: (title, lines, hint)
+    let (title, lines, hint): (&str, Vec<Line>, &str) = match popup {
+        Popup::None => return,
+        Popup::Keys => (
+            " Keys ",
+            KEYS.iter()
+                .map(|(keys, action)| {
+                    Line::from(vec![Span::styled(format!("{keys:<9}"), bold), Span::raw(*action)])
+                })
+                .collect(),
+            " any key to close ",
+        ),
+        Popup::Cibus => (" Cibus ", vec![Line::raw("Did you use today's cibus?")], " y yes · n no · esc cancel "),
+        Popup::Error(message) => (" Error ", vec![Line::raw(message.as_str())], " any key to close "),
+    };
+    let block = Block::bordered()
+        .title(Line::styled(title, bold))
+        .title_bottom(Line::styled(hint, dim))
+        .padding(Padding::horizontal(1));
 
-        // Centered box sized to its content (borders and padding included).
-        let height = KEYS.len() as u16 + 2;
-        let [area] = Layout::vertical([Constraint::Length(height)])
-            .flex(Flex::Center)
-            .areas(frame.area());
-        let [area] = Layout::horizontal([Constraint::Length(30)]).flex(Flex::Center).areas(area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new(lines).block(popup), area);
-    }
+    // Centered box sized to its content (borders and padding included).
+    let width = lines.iter().map(Line::width).max().unwrap_or(0).max(hint.len()) as u16 + 4;
+    let [area] = Layout::vertical([Constraint::Length(lines.len() as u16 + 2)])
+        .flex(Flex::Center)
+        .areas(frame.area());
+    let [area] = Layout::horizontal([Constraint::Length(width)]).flex(Flex::Center).areas(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn run(terminal: &mut DefaultTerminal, interval: Duration) -> io::Result<()> {
-    let mut show_keys = false;
+    let mut popup = Popup::None;
     let _access_request = request_calendar_access();
     let mut calendar = fetch_calendar();
     let mut calendar_fetched = Instant::now();
@@ -324,7 +379,9 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration) -> io::Result<()> {
             calendar = fetch_calendar();
             calendar_fetched = Instant::now();
         }
-        terminal.draw(|frame| draw(frame, &apps, &calendar, show_keys))?;
+        let working_day = is_working_day(now());
+        let cibus = working_day.then(cibus_used_today);
+        terminal.draw(|frame| draw(frame, &apps, &calendar, cibus, &popup))?;
 
         // Wait for a key, a resize, or the refresh interval — whichever comes first.
         if !event::poll(interval)? {
@@ -337,16 +394,37 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration) -> io::Result<()> {
             continue;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if show_keys {
-            show_keys = false;
-            if !(ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))) {
+        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) {
+            break;
+        }
+
+        // An open popup takes the key: it answers the question or closes the popup.
+        match std::mem::replace(&mut popup, Popup::None) {
+            Popup::None => {}
+            Popup::Cibus => {
+                // y records today, n forgets it, Esc cancels; any other key leaves
+                // the question open.
+                let saved = match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => mark_cibus_used(),
+                    KeyCode::Char('n') | KeyCode::Char('N') => mark_cibus_unused(),
+                    KeyCode::Esc => Ok(()),
+                    _ => {
+                        popup = Popup::Cibus;
+                        continue;
+                    }
+                };
+                if let Err(err) = saved {
+                    popup = Popup::Error(format!("Could not save: {err}"));
+                }
                 continue;
             }
+            Popup::Keys | Popup::Error(_) => continue,
         }
+
         match key.code {
-            KeyCode::Char('?') => show_keys = true,
+            KeyCode::Char('?') => popup = Popup::Keys,
+            KeyCode::Char('c') if working_day => popup = Popup::Cibus,
             KeyCode::Char('q') | KeyCode::Esc => break,
-            KeyCode::Char('c') | KeyCode::Char('d') if ctrl => break,
             _ => {}
         }
     }
@@ -364,7 +442,8 @@ Options:
 
 Press ? while running to list the keys.";
 
-const KEYS: [(&str, &str); 2] = [("?", "show this list"), ("q / Esc", "quit")];
+const KEYS: [(&str, &str); 3] =
+    [("c", "set today's cibus used / unused"), ("?", "show this list"), ("q / Esc", "quit")];
 
 fn main() {
     let mut interval = 1.0_f64;
