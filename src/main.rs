@@ -1,5 +1,6 @@
 use std::io::{self, IsTerminal};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
@@ -11,12 +12,17 @@ use core_graphics::window::{
     kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
     kCGWindowOwnerPID,
 };
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::Bool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
+use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventStore};
+use objc2_foundation::{NSDate, NSError};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Flex, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Padding, Paragraph};
+use ratatui::widgets::{Block, Clear, Padding, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 // ---------------------------------------------------------------- windows
@@ -101,30 +107,129 @@ fn label(app: &App) -> String {
     }
 }
 
-// ---------------------------------------------------------------- tui
+// ---------------------------------------------------------------- calendar
 
-fn clock() -> String {
+struct CalendarEvent {
+    title: String,
+    start: i64,
+    end: i64,
+    all_day: bool,
+}
+
+enum Calendar {
+    Events(Vec<CalendarEvent>),
+    /// The macOS permission prompt has not been answered yet.
+    Waiting,
+    Denied,
+    /// macOS answered the access request without granting it or asking the user.
+    Refused(String),
+}
+
+/// Set once macOS has answered the access request: `None` on success,
+/// otherwise the reason it gave.
+static ACCESS_ANSWER: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+/// Asks macOS for Calendar access; shows the system prompt the first time.
+/// The returned store must stay alive while the prompt is open.
+fn request_calendar_access() -> Retained<EKEventStore> {
+    let store = unsafe { EKEventStore::new() };
+    let done = RcBlock::new(|granted: Bool, error: *mut NSError| {
+        let reason = match unsafe { error.as_ref() } {
+            _ if granted.as_bool() => None,
+            Some(error) => Some(error.localizedDescription().to_string()),
+            None => Some("no reason given".to_string()),
+        };
+        *ACCESS_ANSWER.lock().unwrap() = Some(reason);
+    });
+    unsafe { store.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&done)) };
+    store
+}
+
+/// Start and end of the current local day, as Unix timestamps.
+fn today_bounds() -> (i64, i64) {
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&now, &mut tm);
-        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+        (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (0, 0, 0, -1);
+        let start = libc::mktime(&mut tm);
+        tm.tm_mday += 1;
+        tm.tm_isdst = -1;
+        (start, libc::mktime(&mut tm))
     }
 }
 
-/// Draws the app list panel, with the keys popup on top while `show_keys` is on.
-fn draw(frame: &mut Frame, apps: &[App], show_keys: bool) {
+/// Today's events from the calendars set up in macOS (including Google
+/// accounts added under Internet Accounts): all-day first, then by start time.
+fn fetch_calendar() -> Calendar {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let status = EKEventStore::authorizationStatusForEntityType(EKEntityType::Event);
+        if status == EKAuthorizationStatus::NotDetermined {
+            return match ACCESS_ANSWER.lock().unwrap().clone() {
+                Some(Some(reason)) => Calendar::Refused(reason),
+                _ => Calendar::Waiting,
+            };
+        }
+        if status != EKAuthorizationStatus::FullAccess {
+            return Calendar::Denied;
+        }
+
+        // A fresh store each time, so changes synced since the last fetch show up.
+        let store = EKEventStore::new();
+        let (start, end) = today_bounds();
+        let predicate = store.predicateForEventsWithStartDate_endDate_calendars(
+            &NSDate::dateWithTimeIntervalSince1970(start as f64),
+            &NSDate::dateWithTimeIntervalSince1970(end as f64),
+            None,
+        );
+        let mut events: Vec<CalendarEvent> = store
+            .eventsMatchingPredicate(&predicate)
+            .iter()
+            .map(|event| CalendarEvent {
+                title: event.title().to_string(),
+                start: event.startDate().timeIntervalSince1970() as i64,
+                end: event.endDate().timeIntervalSince1970() as i64,
+                all_day: event.isAllDay(),
+            })
+            .collect();
+        events.sort_by_key(|e| (!e.all_day, e.start, e.end));
+        Calendar::Events(events)
+    })
+}
+
+// ---------------------------------------------------------------- tui
+
+fn now() -> i64 {
+    unsafe { libc::time(std::ptr::null_mut()) }
+}
+
+/// Formats a Unix timestamp in local time, e.g. `strftime("%H:%M", ts)`.
+fn strftime(format: &str, timestamp: i64) -> String {
+    let format = std::ffi::CString::new(format).unwrap();
+    let mut buf = [0u8; 64];
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&timestamp, &mut tm);
+        let len = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), format.as_ptr(), &tm);
+        String::from_utf8_lossy(&buf[..len]).into_owned()
+    }
+}
+
+/// Draws the windows and calendar panels, with the keys popup on top while
+/// `show_keys` is on.
+fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, show_keys: bool) {
     let dim = Style::new().add_modifier(Modifier::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
+    let now = now();
 
-    let windows: usize = apps.iter().map(|a| a.windows).sum();
-    let title = format!(" Open Windows · {} apps · {windows} windows ", apps.len());
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(40), Constraint::Fill(1)]).areas(frame.area());
+
+    // Open windows
     let block = Block::bordered()
-        .title(Line::styled(title, bold))
-        .title(Line::from(format!(" {} ", clock())).right_aligned())
+        .title(Line::styled(" Open Windows ", bold))
         .title_bottom(Line::styled(" q quit · ? keys ", dim))
         .padding(Padding::horizontal(1));
-
     let lines: Vec<Line> = if apps.is_empty() {
         vec![Line::styled("No windows found.", dim)]
     } else {
@@ -138,7 +243,48 @@ fn draw(frame: &mut Frame, apps: &[App], show_keys: bool) {
             })
             .collect()
     };
-    frame.render_widget(Paragraph::new(lines).block(block), frame.area());
+    frame.render_widget(Paragraph::new(lines).block(block), left);
+
+    // Today's calendar events
+    let block = Block::bordered()
+        .title(Line::styled(format!(" Today · {} ", strftime("%a %-d %b", now)), bold))
+        .title(Line::from(format!(" {} ", strftime("%H:%M:%S", now))).right_aligned())
+        .padding(Padding::horizontal(1));
+    let lines: Vec<Line> = match calendar {
+        Calendar::Waiting => vec![Line::styled("Waiting for Calendar access…", dim)],
+        Calendar::Denied => vec![
+            Line::raw("No access to Calendar."),
+            Line::styled("Allow your terminal under System Settings →", dim),
+            Line::styled("Privacy & Security → Calendars, then restart it.", dim),
+        ],
+        Calendar::Refused(reason) => vec![
+            Line::raw("macOS refused Calendar access:"),
+            Line::styled(reason.as_str(), dim),
+        ],
+        Calendar::Events(events) if events.is_empty() => {
+            vec![Line::styled("No events today.", dim)]
+        }
+        Calendar::Events(events) => events
+            .iter()
+            .map(|event| {
+                let when = if event.all_day {
+                    "all day".to_string()
+                } else {
+                    format!("{}–{}", strftime("%H:%M", event.start), strftime("%H:%M", event.end))
+                };
+                // Finished events fade out; the one happening now stands out.
+                let style = if !event.all_day && event.end <= now {
+                    dim
+                } else if !event.all_day && event.start <= now {
+                    bold
+                } else {
+                    Style::new()
+                };
+                Line::styled(format!("{when:<11}  {}", event.title), style)
+            })
+            .collect(),
+    };
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), right);
 
     if show_keys {
         let lines: Vec<Line> = KEYS
@@ -165,10 +311,20 @@ fn draw(frame: &mut Frame, apps: &[App], show_keys: bool) {
 
 fn run(terminal: &mut DefaultTerminal, interval: Duration) -> io::Result<()> {
     let mut show_keys = false;
+    let _access_request = request_calendar_access();
+    let mut calendar = fetch_calendar();
+    let mut calendar_fetched = Instant::now();
 
     loop {
         let apps = fetch_apps();
-        terminal.draw(|frame| draw(frame, &apps, show_keys))?;
+        // Events change rarely, so re-read them only every 30 seconds — or every
+        // tick while the permission prompt is still unanswered.
+        let stale = calendar_fetched.elapsed() >= Duration::from_secs(30);
+        if stale || matches!(calendar, Calendar::Waiting | Calendar::Refused(_)) {
+            calendar = fetch_calendar();
+            calendar_fetched = Instant::now();
+        }
+        terminal.draw(|frame| draw(frame, &apps, &calendar, show_keys))?;
 
         // Wait for a key, a resize, or the refresh interval — whichever comes first.
         if !event::poll(interval)? {
