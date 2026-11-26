@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::time::Duration;
 
 use core_foundation::base::{CFType, TCFType};
@@ -11,11 +11,13 @@ use core_graphics::window::{
     kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
     kCGWindowOwnerPID,
 };
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use crossterm::{cursor, execute};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
-use unicode_width::UnicodeWidthChar;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Flex, Layout};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Padding, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
 
 // ---------------------------------------------------------------- windows
 
@@ -99,36 +101,7 @@ fn label(app: &App) -> String {
     }
 }
 
-// ---------------------------------------------------------------- layout
-
-/// Truncates (with an ellipsis) or pads `text` to exactly `width` columns.
-fn fit(text: &str, width: usize) -> String {
-    let mut out: Vec<(char, usize)> = Vec::new();
-    let mut used = 0;
-    let mut truncated = false;
-    for c in text.chars().filter(|c| !c.is_control()) {
-        let w = c.width().unwrap_or(0);
-        if used + w > width {
-            truncated = true;
-            break;
-        }
-        out.push((c, w));
-        used += w;
-    }
-    if truncated && width > 0 {
-        while used + 1 > width {
-            match out.pop() {
-                Some((_, w)) => used -= w,
-                None => break,
-            }
-        }
-        out.push(('…', 1));
-        used += 1;
-    }
-    let mut s: String = out.into_iter().map(|(c, _)| c).collect();
-    s.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
-    s
-}
+// ---------------------------------------------------------------- tui
 
 fn clock() -> String {
     unsafe {
@@ -139,87 +112,63 @@ fn clock() -> String {
     }
 }
 
-// ---------------------------------------------------------------- tui
+/// Draws the app list panel, with the keys popup on top while `show_keys` is on.
+fn draw(frame: &mut Frame, apps: &[App], show_keys: bool) {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
 
-const BOLD: &str = "\x1b[1m";
-const DIM: &str = "\x1b[2m";
-const REVERSE: &str = "\x1b[7m";
-const RESET: &str = "\x1b[0m";
-const CLEAR_EOL: &str = "\x1b[K";
+    let windows: usize = apps.iter().map(|a| a.windows).sum();
+    let title = format!(" Open Windows · {} apps · {windows} windows ", apps.len());
+    let block = Block::bordered()
+        .title(Line::styled(title, bold))
+        .title(Line::from(format!(" {} ", clock())).right_aligned())
+        .title_bottom(Line::styled(" q quit · ? keys ", dim))
+        .padding(Padding::horizontal(1));
 
-/// Restores the terminal when dropped, including on panic.
-struct Screen;
+    let lines: Vec<Line> = if apps.is_empty() {
+        vec![Line::styled("No windows found.", dim)]
+    } else {
+        apps.iter()
+            .map(|app| {
+                let mut spans = vec![Span::raw(app.name.as_str())];
+                if app.windows > 1 {
+                    spans.push(Span::styled(format!(" ({})", app.windows), dim));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).block(block), frame.area());
 
-impl Screen {
-    fn enter() -> io::Result<Screen> {
-        terminal::enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, cursor::Hide)?;
-        Ok(Screen)
+    if show_keys {
+        let lines: Vec<Line> = KEYS
+            .iter()
+            .map(|(keys, action)| {
+                Line::from(vec![Span::styled(format!("{keys:<9}"), bold), Span::raw(*action)])
+            })
+            .collect();
+        let popup = Block::bordered()
+            .title(Line::styled(" Keys ", bold))
+            .title_bottom(Line::styled(" any key to close ", dim))
+            .padding(Padding::horizontal(1));
+
+        // Centered box sized to its content (borders and padding included).
+        let height = KEYS.len() as u16 + 2;
+        let [area] = Layout::vertical([Constraint::Length(height)])
+            .flex(Flex::Center)
+            .areas(frame.area());
+        let [area] = Layout::horizontal([Constraint::Length(30)]).flex(Flex::Center).areas(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(lines).block(popup), area);
     }
 }
 
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let _ = execute!(io::stdout(), cursor::Show, LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-fn run(interval: Duration) -> io::Result<()> {
-    let _screen = Screen::enter()?;
-    let mut stdout = io::stdout();
+fn run(terminal: &mut DefaultTerminal, interval: Duration) -> io::Result<()> {
     let mut show_keys = false;
 
     loop {
         let apps = fetch_apps();
-        let (cols, term_rows) = terminal::size().unwrap_or((80, 24));
-        let (cols, term_rows) = (cols as usize, term_rows as usize);
-
-        let body_height = term_rows.saturating_sub(3).max(1);
-        let visible = &apps[..apps.len().min(body_height)];
-
-        let time = clock();
-        let summary = format!(
-            " Open Windows  {} apps · {} windows",
-            apps.len(),
-            apps.iter().map(|a| a.windows).sum::<usize>()
-        );
-        let title_bar = format!("{}{} ", fit(&summary, cols.saturating_sub(time.len() + 1)), time);
-
-        let mut frame = String::from("\x1b[H");
-        let mut emit = |line: String| {
-            frame.push_str(&line);
-            frame.push_str(RESET);
-            frame.push_str(CLEAR_EOL);
-            frame.push_str("\r\n");
-        };
-
-        emit(format!("{REVERSE}{BOLD}{}", fit(&title_bar, cols)));
-        if show_keys {
-            for (keys, action) in KEYS {
-                let action = fit(action, cols.saturating_sub(14));
-                emit(format!(" {BOLD}{}{RESET} {action}", fit(keys, 12)));
-            }
-        } else if apps.is_empty() {
-            emit(format!("{DIM}{}", fit(" No windows found.", cols)));
-        }
-        for app in visible.iter().filter(|_| !show_keys) {
-            let name = fit(&format!(" {}", app.name), cols);
-            if app.windows > 1 {
-                let count = format!(" ({})", app.windows);
-                let name = fit(&format!(" {}", app.name), cols.saturating_sub(count.len()));
-                emit(format!("{}{DIM}{count}", name.trim_end()));
-            } else {
-                emit(name);
-            }
-        }
-        frame.push_str("\x1b[J"); // clear anything left over below the list
-
-        let footer = if show_keys { " press any key to go back" } else { " q quit · ? keys" };
-        frame.push_str(&format!("\x1b[{term_rows};1H{DIM}{}{RESET}", fit(footer, cols)));
-
-        stdout.write_all(frame.as_bytes())?;
-        stdout.flush()?;
+        terminal.draw(|frame| draw(frame, &apps, show_keys))?;
 
         // Wait for a key, a resize, or the refresh interval — whichever comes first.
         if !event::poll(interval)? {
@@ -292,7 +241,11 @@ fn main() {
         return;
     }
 
-    if let Err(err) = run(Duration::from_secs_f64(interval)) {
+    // `init` enters the alternate screen and restores the terminal on panic.
+    let mut terminal = ratatui::init();
+    let result = run(&mut terminal, Duration::from_secs_f64(interval));
+    ratatui::restore();
+    if let Err(err) = result {
         eprintln!("dashboard: {err}");
         std::process::exit(1);
     }
