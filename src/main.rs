@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
@@ -232,13 +232,71 @@ fn mark_cibus_unused() -> io::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- config
+
+struct Config {
+    /// When to start nagging about an unused cibus, in minutes after midnight.
+    cibus_remind_time: u32,
+}
+
+fn config_file() -> PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".config/dashboard/config.yml")
+}
+
+/// Parses "HH:MM" (24-hour) into minutes after midnight.
+fn parse_time(text: &str) -> Option<u32> {
+    let (hours, minutes) = text.split_once(':')?;
+    let (hours, minutes) = (hours.parse::<u32>().ok()?, minutes.parse::<u32>().ok()?);
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+/// Reads the config file: flat `key: value` lines, with `#` comments.
+/// A missing file means all defaults.
+fn load_config() -> Result<Config, String> {
+    let mut config = Config { cibus_remind_time: 13 * 60 };
+    let path = config_file();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(config),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    for (index, line) in text.lines().enumerate() {
+        let fail = |problem: String| format!("{}:{}: {problem}", path.display(), index + 1);
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line == "---" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(fail("expected `key: value`".into()));
+        };
+        let value = value.trim().trim_matches(['"', '\'']);
+        match key.trim() {
+            "cibus-remind-time" => {
+                config.cibus_remind_time = parse_time(value)
+                    .ok_or_else(|| fail(format!("cibus-remind-time must be HH:MM, got `{value}`")))?;
+            }
+            other => return Err(fail(format!("unknown setting `{other}`"))),
+        }
+    }
+    Ok(config)
+}
+
 // ---------------------------------------------------------------- tui
+
+/// How long Esc silences the cibus reminder.
+const SNOOZE: i64 = 10 * 60;
+
+/// How often the cibus reminder switches colour.
+const FLASH: Duration = Duration::from_millis(500);
 
 enum Popup {
     None,
     Keys,
     /// Asks whether today's cibus was used.
     Cibus,
+    /// Nags, flashing, that today's cibus is still unused.
+    CibusReminder,
     Error(String),
 }
 
@@ -256,6 +314,12 @@ fn strftime(format: &str, timestamp: i64) -> String {
         let len = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), format.as_ptr(), &tm);
         String::from_utf8_lossy(&buf[..len]).into_owned()
     }
+}
+
+/// Minutes since local midnight.
+fn minute_of_day(timestamp: i64) -> u32 {
+    let part = |format| strftime(format, timestamp).parse::<u32>().unwrap_or(0);
+    part("%H") * 60 + part("%M")
 }
 
 /// Draws the windows and calendar panels, with any open popup on top.
@@ -349,12 +413,25 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool
             " any key to close ",
         ),
         Popup::Cibus => (" Cibus ", vec![Line::raw("Did you use today's cibus?")], " y yes · n no · esc cancel "),
+        Popup::CibusReminder => {
+            (" Cibus ", vec![Line::raw("use today's cibus!!")], " y used it · esc snooze 10 min ")
+        }
         Popup::Error(message) => (" Error ", vec![Line::raw(message.as_str())], " any key to close "),
+    };
+    // The reminder flashes between red and orange; other popups keep the terminal's colours.
+    let (style, hint_style) = if matches!(popup, Popup::CibusReminder) {
+        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let orange = (since_epoch.as_millis() / FLASH.as_millis()) % 2 == 1;
+        let color = if orange { Color::Indexed(208) } else { Color::Red };
+        (bold.fg(color), Style::new())
+    } else {
+        (Style::new(), dim)
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
+        .style(style)
         .title(Line::styled(title, bold))
-        .title_bottom(Line::styled(hint, dim))
+        .title_bottom(Line::styled(hint, hint_style))
         .padding(Padding::horizontal(1));
 
     // Centered box sized to its content (borders and padding included).
@@ -367,8 +444,10 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn run(terminal: &mut DefaultTerminal, interval: Duration) -> io::Result<()> {
+fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> io::Result<()> {
     let mut popup = Popup::None;
+    // The cibus reminder stays quiet until this time (set when it is snoozed).
+    let mut snoozed_until = 0;
     let _access_request = request_calendar_access();
     let mut calendar = fetch_calendar();
     let mut calendar_fetched = Instant::now();
@@ -384,10 +463,19 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration) -> io::Result<()> {
         }
         let working_day = is_working_day(now());
         let cibus = working_day.then(cibus_used_today);
+
+        // Past the remind time with today's cibus unused: nag, unless snoozed.
+        // It waits its turn behind any popup that is already open.
+        let due = minute_of_day(now()) >= config.cibus_remind_time && now() >= snoozed_until;
+        if cibus == Some(false) && due && matches!(popup, Popup::None) {
+            popup = Popup::CibusReminder;
+        }
         terminal.draw(|frame| draw(frame, &apps, &calendar, cibus, &popup))?;
 
         // Wait for a key, a resize, or the refresh interval — whichever comes first.
-        if !event::poll(interval)? {
+        // The reminder redraws faster, to keep its flashing even.
+        let wait = if matches!(popup, Popup::CibusReminder) { interval.min(FLASH / 2) } else { interval };
+        if !event::poll(wait)? {
             continue;
         }
         let Event::Key(key) = event::read()? else {
@@ -421,6 +509,21 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration) -> io::Result<()> {
                 }
                 continue;
             }
+            Popup::CibusReminder => {
+                // y records today, Esc snoozes; any other key leaves the reminder up.
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        if let Err(err) = mark_cibus_used() {
+                            // The failed save would otherwise bring the reminder straight back.
+                            snoozed_until = now() + SNOOZE;
+                            popup = Popup::Error(format!("Could not save: {err}"));
+                        }
+                    }
+                    KeyCode::Esc => snoozed_until = now() + SNOOZE,
+                    _ => popup = Popup::CibusReminder,
+                }
+                continue;
+            }
             Popup::Keys | Popup::Error(_) => continue,
         }
 
@@ -442,6 +545,9 @@ Usage: dashboard [OPTIONS]
 Options:
   -n, --interval SECONDS   refresh interval in seconds (default 1)
   -h, --help               show this help
+
+Settings are read from ~/.config/dashboard/config.yml:
+  cibus-remind-time: 13:00   when to start reminding about an unused cibus
 
 Press ? while running to list the keys.";
 
@@ -472,6 +578,11 @@ fn main() {
         }
     }
 
+    let config = load_config().unwrap_or_else(|err| {
+        eprintln!("dashboard: {err}");
+        std::process::exit(2);
+    });
+
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         for app in fetch_apps() {
             println!("{}", label(&app));
@@ -481,7 +592,7 @@ fn main() {
 
     // `init` enters the alternate screen and restores the terminal on panic.
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, Duration::from_secs_f64(interval));
+    let result = run(&mut terminal, Duration::from_secs_f64(interval), &config);
     ratatui::restore();
     if let Err(err) = result {
         eprintln!("dashboard: {err}");
