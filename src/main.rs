@@ -1,5 +1,6 @@
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -198,6 +199,78 @@ fn fetch_calendar() -> Calendar {
     })
 }
 
+// ---------------------------------------------------------------- mail
+
+#[derive(Clone)]
+enum Mail {
+    /// The first answer has not come back yet.
+    Checking,
+    NotRunning,
+    /// Unread messages in Mail's inboxes.
+    Unread(u32),
+    Failed(String),
+}
+
+/// The latest answer from `watch_mail`.
+static MAIL: Mutex<Mail> = Mutex::new(Mail::Checking);
+
+/// Asks Mail.app for its inbox unread count, without launching it.
+const MAIL_SCRIPT: &str = r#"if application "Mail" is running then
+    tell application "Mail" to get unread count of inbox
+else
+    return "not running"
+end if"#;
+
+/// Tells Mail.app to sync with its servers. Left alone in the background it
+/// hears about new mail but not about mail read elsewhere (say, in Gmail).
+/// Mail syncs in its own time; a later count picks up the result.
+const MAIL_SYNC_SCRIPT: &str = r#"if application "Mail" is running then
+    tell application "Mail"
+        check for new mail
+        repeat with each in (every imap account whose enabled is true)
+            synchronize with each
+        end repeat
+    end tell
+end if"#;
+
+/// Unread counts between two syncs: one sync every 30 seconds.
+const MAIL_SYNC_EVERY: u32 = 3;
+
+fn fetch_mail(sync: bool) -> Mail {
+    let mut command = Command::new("/usr/bin/osascript");
+    if sync {
+        command.args(["-e", MAIL_SYNC_SCRIPT]);
+    }
+    let output = match command.args(["-e", MAIL_SCRIPT]).output() {
+        Ok(output) => output,
+        Err(err) => return Mail::Failed(format!("osascript: {err}")),
+    };
+    let answer = String::from_utf8_lossy(&output.stdout);
+    match answer.trim() {
+        _ if !output.status.success() => {
+            let error = String::from_utf8_lossy(&output.stderr);
+            Mail::Failed(error.trim().lines().last().unwrap_or("osascript failed").to_string())
+        }
+        "not running" => Mail::NotRunning,
+        count => match count.parse() {
+            Ok(count) => Mail::Unread(count),
+            Err(_) => Mail::Failed(format!("unexpected answer from Mail: {count}")),
+        },
+    }
+}
+
+/// Keeps `MAIL` fresh from a background thread: Mail can take seconds to
+/// answer (or wait on a permission prompt), which must not freeze the screen.
+fn watch_mail() {
+    std::thread::spawn(|| {
+        for round in 0.. {
+            let mail = fetch_mail(round % MAIL_SYNC_EVERY == 0);
+            *MAIL.lock().unwrap() = mail;
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    });
+}
+
 // ---------------------------------------------------------------- cibus
 
 /// Working days are Sunday through Thursday.
@@ -287,8 +360,14 @@ fn load_config() -> Result<Config, String> {
 /// How long Esc silences the cibus reminder.
 const SNOOZE: i64 = 10 * 60;
 
-/// How often the cibus reminder switches colour.
+/// How often a flashing panel (cibus reminder, unread mail) switches colour.
 const FLASH: Duration = Duration::from_millis(500);
+
+/// The colour a flashing panel shows right now: `first` and `second` in turn.
+fn flash(first: Color, second: Color) -> Color {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    if (since_epoch.as_millis() / FLASH.as_millis()) % 2 == 0 { first } else { second }
+}
 
 enum Popup {
     None,
@@ -322,15 +401,25 @@ fn minute_of_day(timestamp: i64) -> u32 {
     part("%H") * 60 + part("%M")
 }
 
-/// Draws the windows and calendar panels, with any open popup on top.
+/// Draws the windows, calendar and mail panels, with any open popup on top.
 /// `cibus` is `None` on non-working days, otherwise whether today's was used.
-fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool>, popup: &Popup) {
+fn draw(
+    frame: &mut Frame,
+    apps: &[App],
+    calendar: &Calendar,
+    mail: &Mail,
+    cibus: Option<bool>,
+    popup: &Popup,
+) {
     let dim = Style::new().add_modifier(Modifier::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let now = now();
 
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(40), Constraint::Fill(1)]).areas(frame.area());
+    // The mail panel is one line of text plus its borders.
+    let [right, mail_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(right);
 
     // Open windows
     let block = Block::bordered()
@@ -400,6 +489,21 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool
     };
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), right);
 
+    // Mail: the whole panel flashes blue and yellow when something is unread.
+    let (line, style) = match mail {
+        Mail::Checking => (Line::styled("Checking mail…", dim), Style::new()),
+        Mail::NotRunning => (Line::styled("Mail is not running.", dim), Style::new()),
+        Mail::Failed(reason) => (Line::styled(reason.as_str(), dim), Style::new()),
+        Mail::Unread(0) => (Line::raw("no new mail"), Style::new()),
+        Mail::Unread(_) => (Line::styled("you've got mail!", bold), Style::new().fg(flash(Color::Blue, Color::Yellow))),
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .style(style)
+        .title(Line::styled(" Mail ", bold))
+        .padding(Padding::horizontal(1));
+    frame.render_widget(Paragraph::new(line).block(block), mail_area);
+
     // Popup: (title, lines, hint)
     let (title, lines, hint): (&str, Vec<Line>, &str) = match popup {
         Popup::None => return,
@@ -420,10 +524,7 @@ fn draw(frame: &mut Frame, apps: &[App], calendar: &Calendar, cibus: Option<bool
     };
     // The reminder flashes between red and orange; other popups keep the terminal's colours.
     let (style, hint_style) = if matches!(popup, Popup::CibusReminder) {
-        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let orange = (since_epoch.as_millis() / FLASH.as_millis()) % 2 == 1;
-        let color = if orange { Color::Indexed(208) } else { Color::Red };
-        (bold.fg(color), Style::new())
+        (bold.fg(flash(Color::Red, Color::Indexed(208))), Style::new())
     } else {
         (Style::new(), dim)
     };
@@ -451,6 +552,7 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
     let _access_request = request_calendar_access();
     let mut calendar = fetch_calendar();
     let mut calendar_fetched = Instant::now();
+    watch_mail();
 
     loop {
         let apps = fetch_apps();
@@ -470,11 +572,14 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
         if cibus == Some(false) && due && matches!(popup, Popup::None) {
             popup = Popup::CibusReminder;
         }
-        terminal.draw(|frame| draw(frame, &apps, &calendar, cibus, &popup))?;
+        let mail = MAIL.lock().unwrap().clone();
+        terminal.draw(|frame| draw(frame, &apps, &calendar, &mail, cibus, &popup))?;
 
         // Wait for a key, a resize, or the refresh interval — whichever comes first.
-        // The reminder redraws faster, to keep its flashing even.
-        let wait = if matches!(popup, Popup::CibusReminder) { interval.min(FLASH / 2) } else { interval };
+        // Flashing panels redraw faster, to keep their flashing even.
+        let flashing =
+            matches!(popup, Popup::CibusReminder) || matches!(mail, Mail::Unread(1..));
+        let wait = if flashing { interval.min(FLASH / 2) } else { interval };
         if !event::poll(wait)? {
             continue;
         }
