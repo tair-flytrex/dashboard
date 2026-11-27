@@ -18,14 +18,18 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::Bool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
+use objc2_core_graphics::CGColor;
 use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventStore};
 use objc2_foundation::{NSDate, NSError};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Flex, Layout};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
+use unicode_bidi::BidiInfo;
+use unicode_width::UnicodeWidthChar;
 
 // ---------------------------------------------------------------- windows
 
@@ -111,11 +115,35 @@ fn label(app: &App) -> String {
 
 // ---------------------------------------------------------------- calendar
 
+type Rgb = (u8, u8, u8);
+
+/// For events whose calendar has no usable colour.
+const DEFAULT_EVENT_COLOR: Rgb = (3, 155, 229);
+
 struct CalendarEvent {
     title: String,
     start: i64,
     end: i64,
     all_day: bool,
+    /// The colour of the calendar the event is in.
+    color: Rgb,
+}
+
+/// A calendar colour as RGB bytes, if it is an RGB or grey colour.
+fn rgb_bytes(color: &CGColor) -> Option<Rgb> {
+    let count = CGColor::number_of_components(Some(color));
+    let parts = CGColor::components(Some(color));
+    if parts.is_null() {
+        return None;
+    }
+    // The last component is alpha.
+    let parts = unsafe { std::slice::from_raw_parts(parts, count) };
+    let byte = |part: f64| (part.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match *parts {
+        [red, green, blue, _] => Some((byte(red), byte(green), byte(blue))),
+        [grey, _] => Some((byte(grey), byte(grey), byte(grey))),
+        _ => None,
+    }
 }
 
 enum Calendar {
@@ -147,13 +175,15 @@ fn request_calendar_access() -> Retained<EKEventStore> {
     store
 }
 
-/// Start and end of the current local day, as Unix timestamps.
-fn today_bounds() -> (i64, i64) {
+/// Start and end of a local day, as Unix timestamps. `day` counts days from
+/// today: 0 is today, 1 tomorrow, -1 yesterday.
+fn day_bounds(day: i32) -> (i64, i64) {
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&now, &mut tm);
         (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (0, 0, 0, -1);
+        tm.tm_mday += day;
         let start = libc::mktime(&mut tm);
         tm.tm_mday += 1;
         tm.tm_isdst = -1;
@@ -161,9 +191,10 @@ fn today_bounds() -> (i64, i64) {
     }
 }
 
-/// Today's events from the calendars set up in macOS (including Google
-/// accounts added under Internet Accounts): all-day first, then by start time.
-fn fetch_calendar() -> Calendar {
+/// One day's events (`day` as in `day_bounds`) from the calendars set up in
+/// macOS (including Google accounts added under Internet Accounts): all-day
+/// first, then by start time.
+fn fetch_calendar(day: i32) -> Calendar {
     objc2::rc::autoreleasepool(|_| unsafe {
         let status = EKEventStore::authorizationStatusForEntityType(EKEntityType::Event);
         if status == EKAuthorizationStatus::NotDetermined {
@@ -178,7 +209,7 @@ fn fetch_calendar() -> Calendar {
 
         // A fresh store each time, so changes synced since the last fetch show up.
         let store = EKEventStore::new();
-        let (start, end) = today_bounds();
+        let (start, end) = day_bounds(day);
         let predicate = store.predicateForEventsWithStartDate_endDate_calendars(
             &NSDate::dateWithTimeIntervalSince1970(start as f64),
             &NSDate::dateWithTimeIntervalSince1970(end as f64),
@@ -192,6 +223,11 @@ fn fetch_calendar() -> Calendar {
                 start: event.startDate().timeIntervalSince1970() as i64,
                 end: event.endDate().timeIntervalSince1970() as i64,
                 all_day: event.isAllDay(),
+                color: event
+                    .calendar()
+                    .and_then(|calendar| calendar.CGColor())
+                    .and_then(|color| rgb_bytes(&color))
+                    .unwrap_or(DEFAULT_EVENT_COLOR),
             })
             .collect();
         events.sort_by_key(|e| (!e.all_day, e.start, e.end));
@@ -401,12 +437,263 @@ fn minute_of_day(timestamp: i64) -> u32 {
     part("%H") * 60 + part("%M")
 }
 
+/// What the calendar panel shows.
+struct DayView {
+    /// Days from today: 0 is today, 1 tomorrow, -1 yesterday.
+    day: i32,
+    /// Screen lines per hour.
+    rows_per_hour: u16,
+    /// The hour on the first line of the grid.
+    top_hour: u16,
+}
+
+fn rgb(color: Rgb) -> Color {
+    Color::Rgb(color.0, color.1, color.2)
+}
+
+/// `a` moved `t` of the way towards `b`.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let channel = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    (channel(a.0, b.0), channel(a.1, b.1), channel(a.2, b.2))
+}
+
+/// Puts overlapping spans side by side: for each span (sorted by start),
+/// its column and how many columns its group of overlapping spans has.
+fn pack(spans: &[(i32, i32)]) -> Vec<(usize, usize)> {
+    let mut placed = vec![(0, 1); spans.len()];
+    let mut group: Vec<usize> = Vec::new();
+    let mut group_end = 0;
+    // Where the last span in each column of the group ends.
+    let mut column_ends: Vec<i32> = Vec::new();
+    for (index, &(top, bottom)) in spans.iter().enumerate() {
+        if top >= group_end {
+            for &member in &group {
+                placed[member].1 = column_ends.len();
+            }
+            group.clear();
+            column_ends.clear();
+        }
+        let column = column_ends.iter().position(|&end| end <= top).unwrap_or_else(|| {
+            column_ends.push(0);
+            column_ends.len() - 1
+        });
+        column_ends[column] = bottom;
+        placed[index].0 = column;
+        group.push(index);
+        group_end = group_end.max(bottom);
+    }
+    for &member in &group {
+        placed[member].1 = column_ends.len();
+    }
+    placed
+}
+
+/// `text` cut to at most `max_width` cells and put in the order it is read on
+/// screen, for terminals that draw every character left to right: without
+/// this, Hebrew and Arabic come out backwards. Cutting first keeps the
+/// beginning of a right-to-left title rather than its end.
+fn visual(text: &str, max_width: usize) -> String {
+    let mut width = 0;
+    let end = text
+        .char_indices()
+        .find(|(_, c)| {
+            width += c.width().unwrap_or(0);
+            width > max_width || *c == '\n'
+        })
+        .map_or(text.len(), |(index, _)| index);
+    let text = &text[..end];
+    let info = BidiInfo::new(text, None);
+    if !info.has_rtl() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for paragraph in &info.paragraphs {
+        let (levels, runs) = info.visual_runs(paragraph, paragraph.range.clone());
+        for run in runs {
+            if !levels[run.start].is_rtl() {
+                out.push_str(&text[run]);
+                continue;
+            }
+            // Right-to-left run: last character first. Marks stay after the
+            // letter they sit on, and brackets flip to face the other way.
+            let mut marks = Vec::new();
+            for c in text[run].chars().rev() {
+                if c.width() == Some(0) {
+                    marks.push(c);
+                    continue;
+                }
+                out.push(match c {
+                    '(' => ')',
+                    ')' => '(',
+                    '[' => ']',
+                    ']' => '[',
+                    '{' => '}',
+                    '}' => '{',
+                    '<' => '>',
+                    '>' => '<',
+                    other => other,
+                });
+                out.extend(marks.drain(..).rev());
+            }
+        }
+    }
+    out
+}
+
+/// Draws one event: a bar in its colour on the left, over a dark tint of it.
+/// `rows` holds the screen line of each of its rows, `None` for rows scrolled
+/// out of view; `title` goes on its first row, followed by `suffix`, and
+/// `second` on the row after.
+#[allow(clippy::too_many_arguments)]
+fn draw_event(
+    buf: &mut Buffer,
+    x: u16,
+    width: u16,
+    rows: &[Option<u16>],
+    title: &str,
+    suffix: &str,
+    second: Option<&str>,
+    color: Rgb,
+    past: bool,
+    current: bool,
+) {
+    if width < 2 {
+        return;
+    }
+    // Finished events fade out; the one happening now stands out.
+    let black = (0, 0, 0);
+    let bg = mix(color, black, if past { 0.84 } else if current { 0.6 } else { 0.72 });
+    let bar = if past { mix(color, black, 0.45) } else { color };
+    let ink = if past { mix(color, (128, 128, 128), 0.6) } else { mix(color, (255, 255, 255), 0.7) };
+    let weight = if current { Modifier::BOLD } else { Modifier::empty() };
+    for y in rows.iter().flatten() {
+        for cell_x in x..x + width {
+            buf[(cell_x, *y)].reset();
+            buf[(cell_x, *y)].set_bg(rgb(bg));
+        }
+        buf[(x, *y)].set_symbol("▌").set_fg(rgb(bar));
+    }
+    // Text starts after the bar and a space, and leaves one cell free on the right.
+    let room = width.saturating_sub(3) as usize;
+    let first = visual(title, room.saturating_sub(suffix.len())) + suffix;
+    let texts =
+        [(Some(first.as_str()), Style::new().fg(rgb(ink)).add_modifier(weight)), (second, Style::new().fg(rgb(ink)))];
+    for ((text, style), y) in texts.into_iter().zip(rows) {
+        if let (Some(text), Some(y)) = (text, y) {
+            buf.set_stringn(x + 2, *y, text, room, style);
+        }
+    }
+}
+
+/// Draws a day the way Google Calendar's day view does: all-day events on
+/// top, then an hour grid with each event placed by its times, overlapping
+/// events side by side, and a red line at the current time.
+fn draw_day(buf: &mut Buffer, area: Rect, events: &[CalendarEvent], view: &mut DayView, now: i64) {
+    const GUTTER: u16 = 6; // "09:00 "
+    const RED: Rgb = (234, 67, 53);
+    if area.width < GUTTER + 8 || area.height < 3 {
+        return;
+    }
+    let faint = Style::new().fg(Color::DarkGray);
+    let (day_start, day_end) = day_bounds(view.day);
+    let rows_per_hour = view.rows_per_hour;
+    let events_x = area.x + GUTTER;
+    // One free cell on the right, as in Google Calendar.
+    let events_width = area.width - GUTTER - 1;
+
+    // All-day events, one line each (on at most a third of the panel), then a separator.
+    let mut grid_y = area.y;
+    for event in events.iter().filter(|e| e.all_day).take(area.height as usize / 3) {
+        draw_event(buf, events_x, events_width, &[Some(grid_y)], &event.title, "", None, event.color, day_end <= now, false);
+        grid_y += 1;
+    }
+    if grid_y > area.y {
+        for x in area.x..area.right() {
+            buf[(x, grid_y)].set_symbol("─").set_style(faint);
+        }
+        grid_y += 1;
+    }
+    let grid = Rect { x: events_x, y: grid_y, width: events_width, height: area.bottom() - grid_y };
+
+    // Scroll: never past the end of the day.
+    let day_rows = 24 * rows_per_hour;
+    let max_top_hour = day_rows.saturating_sub(grid.height).div_ceil(rows_per_hour);
+    view.top_hour = view.top_hour.min(max_top_hour);
+    let top_row = (view.top_hour * rows_per_hour) as i32;
+    let screen = |row: i32| {
+        let line = row - top_row;
+        (0..grid.height as i32).contains(&line).then(|| grid.y + line as u16)
+    };
+
+    // Hour labels and lines.
+    for line in 0..grid.height {
+        let row = top_row as u16 + line;
+        if row % rows_per_hour != 0 || row >= day_rows {
+            continue;
+        }
+        buf.set_string(area.x, grid.y + line, format!("{:02}:00", row / rows_per_hour), faint);
+        if rows_per_hour >= 2 {
+            for x in grid.x..grid.right() {
+                buf[(x, grid.y + line)].set_symbol("─").set_style(faint);
+            }
+        }
+    }
+
+    // Timed events, each on the rows its times cover (at least one), cut off
+    // at the day's ends.
+    let timed: Vec<&CalendarEvent> = events.iter().filter(|e| !e.all_day).collect();
+    let spans: Vec<(i32, i32)> = timed
+        .iter()
+        .map(|event| {
+            let minute = |timestamp: i64| ((timestamp - day_start).clamp(0, 24 * 3600) / 60) as i32;
+            let per_hour = rows_per_hour as i32;
+            let top = (minute(event.start) * per_hour / 60).min(day_rows as i32 - 1);
+            (top, ((minute(event.end) * per_hour + 59) / 60).max(top + 1))
+        })
+        .collect();
+    for ((event, &(top, bottom)), (column, columns)) in timed.iter().zip(&spans).zip(pack(&spans)) {
+        let column_width = grid.width / columns as u16;
+        let x = grid.x + column as u16 * column_width;
+        // One cell between neighbours; the last column runs to the edge.
+        let width = if column + 1 == columns { grid.right() - x } else { column_width.saturating_sub(1) };
+        let rows: Vec<Option<u16>> = (top..bottom).map(screen).collect();
+        // A one-row event shows "title, start"; taller ones put the times on row two.
+        let (start, end) = (strftime("%H:%M", event.start), strftime("%H:%M", event.end));
+        let (suffix, second) = if rows.len() == 1 {
+            (format!(", {start}"), None)
+        } else {
+            (String::new(), Some(format!("{start}–{end}")))
+        };
+        let (past, current) = (event.end <= now, event.start <= now && now < event.end);
+        draw_event(buf, x, width, &rows, &event.title, &suffix, second.as_deref(), event.color, past, current);
+    }
+
+    // The "now" line: over hour lines and blank cells, never over text.
+    if !(day_start..day_end).contains(&now) {
+        return;
+    }
+    if let Some(y) = screen((minute_of_day(now) * rows_per_hour as u32 / 60) as i32) {
+        let red = Style::new().fg(rgb(RED)).add_modifier(Modifier::BOLD);
+        buf.set_string(area.x, y, strftime("%H:%M", now), red);
+        buf[(grid.x - 1, y)].set_symbol("●").set_style(red);
+        for x in grid.x..grid.right() {
+            let cell = &mut buf[(x, y)];
+            if matches!(cell.symbol(), " " | "─") {
+                let bg = cell.bg;
+                cell.reset();
+                cell.set_symbol("━").set_fg(rgb(RED)).set_bg(bg);
+            }
+        }
+    }
+}
+
 /// Draws the windows, calendar and mail panels, with any open popup on top.
 /// `cibus` is `None` on non-working days, otherwise whether today's was used.
 fn draw(
     frame: &mut Frame,
     apps: &[App],
     calendar: &Calendar,
+    view: &mut DayView,
     mail: &Mail,
     cibus: Option<bool>,
     popup: &Popup,
@@ -442,8 +729,15 @@ fn draw(
     };
     frame.render_widget(Paragraph::new(lines).block(block), left);
 
-    // Today's calendar events
-    let mut title = vec![Span::styled(format!(" Today · {} ", strftime("%a %-d %b", now)), bold)];
+    // The calendar: one day's events
+    let date = strftime("%a %-d %b", day_bounds(view.day).0);
+    let day = match view.day {
+        0 => format!(" Today · {date} "),
+        1 => format!(" Tomorrow · {date} "),
+        -1 => format!(" Yesterday · {date} "),
+        _ => format!(" {date} "),
+    };
+    let mut title = vec![Span::styled(day, bold)];
     if let Some(used) = cibus {
         let color = if used { Color::Green } else { Color::Red };
         title.push(Span::styled("cibu$ ", bold.fg(color)));
@@ -453,7 +747,13 @@ fn draw(
         .title(Line::from(title))
         .title(Line::from(format!(" {} ", strftime("%H:%M:%S", now))).right_aligned())
         .padding(Padding::horizontal(1));
+    let inner = block.inner(right);
+    frame.render_widget(block, right);
     let lines: Vec<Line> = match calendar {
+        Calendar::Events(events) => {
+            draw_day(frame.buffer_mut(), inner, events, view, now);
+            Vec::new()
+        }
         Calendar::Waiting => vec![Line::styled("Waiting for Calendar access…", dim)],
         Calendar::Denied => vec![
             Line::raw("No access to Calendar."),
@@ -464,30 +764,10 @@ fn draw(
             Line::raw("macOS refused Calendar access:"),
             Line::styled(reason.as_str(), dim),
         ],
-        Calendar::Events(events) if events.is_empty() => {
-            vec![Line::styled("No events today.", dim)]
-        }
-        Calendar::Events(events) => events
-            .iter()
-            .map(|event| {
-                let when = if event.all_day {
-                    "all day".to_string()
-                } else {
-                    format!("{}–{}", strftime("%H:%M", event.start), strftime("%H:%M", event.end))
-                };
-                // Finished events fade out; the one happening now stands out.
-                let style = if !event.all_day && event.end <= now {
-                    dim
-                } else if !event.all_day && event.start <= now {
-                    bold
-                } else {
-                    Style::new()
-                };
-                Line::styled(format!("{when:<11}  {}", event.title), style)
-            })
-            .collect(),
     };
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), right);
+    if !lines.is_empty() {
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
 
     // Mail: the whole panel flashes blue and yellow when something is unread.
     let (line, style) = match mail {
@@ -550,7 +830,8 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
     // The cibus reminder stays quiet until this time (set when it is snoozed).
     let mut snoozed_until = 0;
     let _access_request = request_calendar_access();
-    let mut calendar = fetch_calendar();
+    let mut view = DayView { day: 0, rows_per_hour: 3, top_hour: 10 };
+    let mut calendar = fetch_calendar(view.day);
     let mut calendar_fetched = Instant::now();
     watch_mail();
 
@@ -560,7 +841,7 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
         // tick while the permission prompt is still unanswered.
         let stale = calendar_fetched.elapsed() >= Duration::from_secs(30);
         if stale || matches!(calendar, Calendar::Waiting | Calendar::Refused(_)) {
-            calendar = fetch_calendar();
+            calendar = fetch_calendar(view.day);
             calendar_fetched = Instant::now();
         }
         let working_day = is_working_day(now());
@@ -573,7 +854,7 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
             popup = Popup::CibusReminder;
         }
         let mail = MAIL.lock().unwrap().clone();
-        terminal.draw(|frame| draw(frame, &apps, &calendar, &mail, cibus, &popup))?;
+        terminal.draw(|frame| draw(frame, &apps, &calendar, &mut view, &mail, cibus, &popup))?;
 
         // Wait for a key, a resize, or the refresh interval — whichever comes first.
         // Flashing panels redraw faster, to keep their flashing even.
@@ -636,6 +917,21 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
             KeyCode::Char('?') => popup = Popup::Keys,
             KeyCode::Char('c') if working_day => popup = Popup::Cibus,
             KeyCode::Char('q') | KeyCode::Esc => break,
+            // The calendar: another day, scroll, zoom.
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('t') => {
+                view.day = match key.code {
+                    KeyCode::Left => view.day - 1,
+                    KeyCode::Right => view.day + 1,
+                    _ => 0,
+                };
+                calendar = fetch_calendar(view.day);
+                calendar_fetched = Instant::now();
+            }
+            KeyCode::Up => view.top_hour = view.top_hour.saturating_sub(1),
+            // `draw_day` stops this at the end of the day.
+            KeyCode::Down => view.top_hour = (view.top_hour + 1).min(23),
+            KeyCode::Char('+') | KeyCode::Char('=') => view.rows_per_hour = (view.rows_per_hour + 1).min(4),
+            KeyCode::Char('-') => view.rows_per_hour = (view.rows_per_hour - 1).max(1),
             _ => {}
         }
     }
@@ -656,8 +952,15 @@ Settings are read from ~/.config/dashboard/config.yml:
 
 Press ? while running to list the keys.";
 
-const KEYS: [(&str, &str); 3] =
-    [("c", "set today's cibus used / unused"), ("?", "show this list"), ("q / Esc", "quit")];
+const KEYS: [(&str, &str); 7] = [
+    ("← / →", "calendar: previous / next day"),
+    ("t", "calendar: back to today"),
+    ("↑ / ↓", "calendar: scroll"),
+    ("+ / -", "calendar: more / fewer rows per hour"),
+    ("c", "set today's cibus used / unused"),
+    ("?", "show this list"),
+    ("q / Esc", "quit")
+];
 
 fn main() {
     let mut interval = 1.0_f64;
