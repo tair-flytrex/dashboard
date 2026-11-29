@@ -443,8 +443,8 @@ struct DayView {
     day: i32,
     /// Screen lines per hour.
     rows_per_hour: u16,
-    /// The hour on the first line of the grid.
-    top_hour: u16,
+    /// The row on the first line of the grid, counted from midnight.
+    top_row: u16,
 }
 
 fn rgb(color: Rgb) -> Color {
@@ -617,9 +617,8 @@ fn draw_day(buf: &mut Buffer, area: Rect, events: &[CalendarEvent], view: &mut D
 
     // Scroll: never past the end of the day.
     let day_rows = 24 * rows_per_hour;
-    let max_top_hour = day_rows.saturating_sub(grid.height).div_ceil(rows_per_hour);
-    view.top_hour = view.top_hour.min(max_top_hour);
-    let top_row = (view.top_hour * rows_per_hour) as i32;
+    view.top_row = view.top_row.min(day_rows.saturating_sub(grid.height));
+    let top_row = view.top_row as i32;
     let screen = |row: i32| {
         let line = row - top_row;
         (0..grid.height as i32).contains(&line).then(|| grid.y + line as u16)
@@ -631,10 +630,14 @@ fn draw_day(buf: &mut Buffer, area: Rect, events: &[CalendarEvent], view: &mut D
         if row % rows_per_hour != 0 || row >= day_rows {
             continue;
         }
-        buf.set_string(area.x, grid.y + line, format!("{:02}:00", row / rows_per_hour), faint);
-        if rows_per_hour >= 2 {
+        let hour = row / rows_per_hour;
+        buf.set_string(area.x, grid.y + line, format!("{hour:02}:00"), faint);
+        // The working day's two ends get a heavier line, at any zoom.
+        let heavy = matches!(hour, 10 | 18);
+        if heavy || rows_per_hour >= 2 {
             for x in grid.x..grid.right() {
-                buf[(x, grid.y + line)].set_symbol("─").set_style(faint);
+                let (symbol, style) = if heavy { ("━", Style::new().fg(Color::White)) } else { ("─", faint) };
+                buf[(x, grid.y + line)].set_symbol(symbol).set_style(style);
             }
         }
     }
@@ -678,7 +681,7 @@ fn draw_day(buf: &mut Buffer, area: Rect, events: &[CalendarEvent], view: &mut D
         buf[(grid.x - 1, y)].set_symbol("●").set_style(red);
         for x in grid.x..grid.right() {
             let cell = &mut buf[(x, y)];
-            if matches!(cell.symbol(), " " | "─") {
+            if matches!(cell.symbol(), " " | "─" | "━") {
                 let bg = cell.bg;
                 cell.reset();
                 cell.set_symbol("━").set_fg(rgb(RED)).set_bg(bg);
@@ -830,7 +833,7 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
     // The cibus reminder stays quiet until this time (set when it is snoozed).
     let mut snoozed_until = 0;
     let _access_request = request_calendar_access();
-    let mut view = DayView { day: 0, rows_per_hour: 3, top_hour: 10 };
+    let mut view = DayView { day: 0, rows_per_hour: 3, top_row: 9 * 3 + 1 };
     let mut calendar = fetch_calendar(view.day);
     let mut calendar_fetched = Instant::now();
     watch_mail();
@@ -927,11 +930,16 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
                 calendar = fetch_calendar(view.day);
                 calendar_fetched = Instant::now();
             }
-            KeyCode::Up => view.top_hour = view.top_hour.saturating_sub(1),
+            KeyCode::Up => view.top_row = view.top_row.saturating_sub(1),
             // `draw_day` stops this at the end of the day.
-            KeyCode::Down => view.top_hour = (view.top_hour + 1).min(23),
-            KeyCode::Char('+') | KeyCode::Char('=') => view.rows_per_hour = (view.rows_per_hour + 1).min(4),
-            KeyCode::Char('-') => view.rows_per_hour = (view.rows_per_hour - 1).max(1),
+            KeyCode::Down => view.top_row += 1,
+            KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Char('-') => {
+                // Zooming keeps the same time on the first line.
+                let rows = if key.code == KeyCode::Char('-') { -1 } else { 1 };
+                let rows_per_hour = view.rows_per_hour.saturating_add_signed(rows).clamp(1, 4);
+                view.top_row = view.top_row * rows_per_hour / view.rows_per_hour;
+                view.rows_per_hour = rows_per_hour;
+            }
             _ => {}
         }
     }
