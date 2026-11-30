@@ -1,4 +1,5 @@
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
@@ -14,13 +15,7 @@ use core_graphics::window::{
     kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
     kCGWindowOwnerPID,
 };
-use block2::RcBlock;
-use objc2::rc::Retained;
-use objc2::runtime::Bool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
-use objc2_core_graphics::CGColor;
-use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventStore};
-use objc2_foundation::{NSDate, NSError};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
@@ -113,12 +108,66 @@ fn label(app: &App) -> String {
     }
 }
 
+// ---------------------------------------------------------------- agent
+
+/// Dashboard Agent.app, under the home directory (see `install-agent.sh`).
+/// It holds the macOS permissions for Calendar and Mail, so the terminal
+/// needs none; the dashboard asks it for both over a Unix socket.
+const AGENT_APP: &str = "Applications/Dashboard Agent.app";
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+/// Must match `socket_file` in the agent.
+fn agent_socket() -> PathBuf {
+    home().join(".cache/dashboard/agent.sock")
+}
+
+/// When the agent was last started, so that it is not started over and over
+/// while it comes up.
+static AGENT_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Starts the agent as its own app, in the background. It has to go through
+/// `open`: run as our child, macOS would count it as part of the terminal.
+fn start_agent() -> Result<(), String> {
+    let app = home().join(AGENT_APP);
+    if !app.exists() {
+        return Err("Dashboard Agent is not installed: run ./install-agent.sh".into());
+    }
+    let mut started = AGENT_STARTED.lock().unwrap();
+    if started.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+        return Ok(());
+    }
+    *started = Some(Instant::now());
+    match Command::new("/usr/bin/open").arg("-g").arg("-a").arg(&app).output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+        Err(err) => Err(format!("open: {err}")),
+    }
+}
+
+/// Sends the agent one request and returns its answer, starting the agent if
+/// it is not running. The protocol is described in `src/bin/dashboard-agent.rs`.
+fn ask_agent(request: &str) -> Result<String, String> {
+    let Ok(mut stream) = UnixStream::connect(agent_socket()) else {
+        start_agent()?;
+        return Err("Starting Dashboard Agent…".into());
+    };
+    let ask = |stream: &mut UnixStream| -> io::Result<String> {
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        stream.write_all(format!("{request}\n").as_bytes())?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer)?;
+        Ok(answer)
+    };
+    ask(&mut stream).map_err(|err| format!("Dashboard Agent: {err}"))
+}
+
 // ---------------------------------------------------------------- calendar
 
 type Rgb = (u8, u8, u8);
-
-/// For events whose calendar has no usable colour.
-const DEFAULT_EVENT_COLOR: Rgb = (3, 155, 229);
 
 struct CalendarEvent {
     title: String,
@@ -129,23 +178,6 @@ struct CalendarEvent {
     color: Rgb,
 }
 
-/// A calendar colour as RGB bytes, if it is an RGB or grey colour.
-fn rgb_bytes(color: &CGColor) -> Option<Rgb> {
-    let count = CGColor::number_of_components(Some(color));
-    let parts = CGColor::components(Some(color));
-    if parts.is_null() {
-        return None;
-    }
-    // The last component is alpha.
-    let parts = unsafe { std::slice::from_raw_parts(parts, count) };
-    let byte = |part: f64| (part.clamp(0.0, 1.0) * 255.0).round() as u8;
-    match *parts {
-        [red, green, blue, _] => Some((byte(red), byte(green), byte(blue))),
-        [grey, _] => Some((byte(grey), byte(grey), byte(grey))),
-        _ => None,
-    }
-}
-
 enum Calendar {
     Events(Vec<CalendarEvent>),
     /// The macOS permission prompt has not been answered yet.
@@ -153,26 +185,8 @@ enum Calendar {
     Denied,
     /// macOS answered the access request without granting it or asking the user.
     Refused(String),
-}
-
-/// Set once macOS has answered the access request: `None` on success,
-/// otherwise the reason it gave.
-static ACCESS_ANSWER: Mutex<Option<Option<String>>> = Mutex::new(None);
-
-/// Asks macOS for Calendar access; shows the system prompt the first time.
-/// The returned store must stay alive while the prompt is open.
-fn request_calendar_access() -> Retained<EKEventStore> {
-    let store = unsafe { EKEventStore::new() };
-    let done = RcBlock::new(|granted: Bool, error: *mut NSError| {
-        let reason = match unsafe { error.as_ref() } {
-            _ if granted.as_bool() => None,
-            Some(error) => Some(error.localizedDescription().to_string()),
-            None => Some("no reason given".to_string()),
-        };
-        *ACCESS_ANSWER.lock().unwrap() = Some(reason);
-    });
-    unsafe { store.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&done)) };
-    store
+    /// The agent gave no usable answer; this says why.
+    NoAgent(String),
 }
 
 /// Start and end of a local day, as Unix timestamps. `day` counts days from
@@ -191,48 +205,38 @@ fn day_bounds(day: i32) -> (i64, i64) {
     }
 }
 
-/// One day's events (`day` as in `day_bounds`) from the calendars set up in
-/// macOS (including Google accounts added under Internet Accounts): all-day
-/// first, then by start time.
-fn fetch_calendar(day: i32) -> Calendar {
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let status = EKEventStore::authorizationStatusForEntityType(EKEntityType::Event);
-        if status == EKAuthorizationStatus::NotDetermined {
-            return match ACCESS_ANSWER.lock().unwrap().clone() {
-                Some(Some(reason)) => Calendar::Refused(reason),
-                _ => Calendar::Waiting,
-            };
-        }
-        if status != EKAuthorizationStatus::FullAccess {
-            return Calendar::Denied;
-        }
+/// One event from a line of the agent's answer.
+fn parse_event(line: &str) -> Option<CalendarEvent> {
+    let mut fields = line.splitn(7, '\t');
+    let mut next = || fields.next();
+    let start = next()?.parse().ok()?;
+    let end = next()?.parse().ok()?;
+    let all_day = next()? == "1";
+    let color = (next()?.parse().ok()?, next()?.parse().ok()?, next()?.parse().ok()?);
+    Some(CalendarEvent { title: next()?.to_string(), start, end, all_day, color })
+}
 
-        // A fresh store each time, so changes synced since the last fetch show up.
-        let store = EKEventStore::new();
-        let (start, end) = day_bounds(day);
-        let predicate = store.predicateForEventsWithStartDate_endDate_calendars(
-            &NSDate::dateWithTimeIntervalSince1970(start as f64),
-            &NSDate::dateWithTimeIntervalSince1970(end as f64),
-            None,
-        );
-        let mut events: Vec<CalendarEvent> = store
-            .eventsMatchingPredicate(&predicate)
-            .iter()
-            .map(|event| CalendarEvent {
-                title: event.title().to_string(),
-                start: event.startDate().timeIntervalSince1970() as i64,
-                end: event.endDate().timeIntervalSince1970() as i64,
-                all_day: event.isAllDay(),
-                color: event
-                    .calendar()
-                    .and_then(|calendar| calendar.CGColor())
-                    .and_then(|color| rgb_bytes(&color))
-                    .unwrap_or(DEFAULT_EVENT_COLOR),
-            })
-            .collect();
-        events.sort_by_key(|e| (!e.all_day, e.start, e.end));
-        Calendar::Events(events)
-    })
+/// One day's events (`day` as in `day_bounds`), as the agent reads them from
+/// the calendars set up in macOS: all-day first, then by start time.
+fn fetch_calendar(day: i32) -> Calendar {
+    let (start, end) = day_bounds(day);
+    let answer = match ask_agent(&format!("calendar {start} {end}")) {
+        Ok(answer) => answer,
+        Err(reason) => return Calendar::NoAgent(reason),
+    };
+    let mut lines = answer.lines();
+    let status = lines.next().unwrap_or_default();
+    match status.split_once(' ').unwrap_or((status, "")) {
+        ("events", _) => {
+            let mut events: Vec<CalendarEvent> = lines.filter_map(parse_event).collect();
+            events.sort_by_key(|e| (!e.all_day, e.start, e.end));
+            Calendar::Events(events)
+        }
+        ("waiting", _) => Calendar::Waiting,
+        ("denied", _) => Calendar::Denied,
+        ("refused", reason) => Calendar::Refused(reason.to_string()),
+        _ => Calendar::NoAgent(format!("Unexpected answer from Dashboard Agent: {status}")),
+    }
 }
 
 // ---------------------------------------------------------------- mail
@@ -250,59 +254,33 @@ enum Mail {
 /// The latest answer from `watch_mail`.
 static MAIL: Mutex<Mail> = Mutex::new(Mail::Checking);
 
-/// Asks Mail.app for its inbox unread count, without launching it.
-const MAIL_SCRIPT: &str = r#"if application "Mail" is running then
-    tell application "Mail" to get unread count of inbox
-else
-    return "not running"
-end if"#;
-
-/// Tells Mail.app to sync with its servers. Left alone in the background it
-/// hears about new mail but not about mail read elsewhere (say, in Gmail).
-/// Mail syncs in its own time; a later count picks up the result.
-const MAIL_SYNC_SCRIPT: &str = r#"if application "Mail" is running then
-    tell application "Mail"
-        check for new mail
-        repeat with each in (every imap account whose enabled is true)
-            synchronize with each
-        end repeat
-    end tell
-end if"#;
-
-/// Unread counts between two syncs: one sync every 30 seconds.
-const MAIL_SYNC_EVERY: u32 = 3;
-
-fn fetch_mail(sync: bool) -> Mail {
-    let mut command = Command::new("/usr/bin/osascript");
-    if sync {
-        command.args(["-e", MAIL_SYNC_SCRIPT]);
-    }
-    let output = match command.args(["-e", MAIL_SCRIPT]).output() {
-        Ok(output) => output,
-        Err(err) => return Mail::Failed(format!("osascript: {err}")),
+/// The agent's latest word on Mail.app; it does the asking and the syncing.
+fn fetch_mail() -> Mail {
+    let answer = match ask_agent("mail") {
+        Ok(answer) => answer,
+        Err(reason) => return Mail::Failed(reason),
     };
-    let answer = String::from_utf8_lossy(&output.stdout);
-    match answer.trim() {
-        _ if !output.status.success() => {
-            let error = String::from_utf8_lossy(&output.stderr);
-            Mail::Failed(error.trim().lines().last().unwrap_or("osascript failed").to_string())
-        }
-        "not running" => Mail::NotRunning,
-        count => match count.parse() {
+    let answer = answer.trim();
+    match answer.split_once(' ').unwrap_or((answer, "")) {
+        ("checking", _) => Mail::Checking,
+        ("not-running", _) => Mail::NotRunning,
+        ("failed", reason) => Mail::Failed(reason.to_string()),
+        ("unread", count) => match count.parse() {
             Ok(count) => Mail::Unread(count),
-            Err(_) => Mail::Failed(format!("unexpected answer from Mail: {count}")),
+            Err(_) => Mail::Failed(format!("Unexpected answer from Dashboard Agent: {answer}")),
         },
+        _ => Mail::Failed(format!("Unexpected answer from Dashboard Agent: {answer}")),
     }
 }
 
-/// Keeps `MAIL` fresh from a background thread: Mail can take seconds to
-/// answer (or wait on a permission prompt), which must not freeze the screen.
+/// Keeps `MAIL` fresh from a background thread. Asking this often also tells
+/// the agent that a dashboard is still running: it quits when nobody asks.
 fn watch_mail() {
     std::thread::spawn(|| {
-        for round in 0.. {
-            let mail = fetch_mail(round % MAIL_SYNC_EVERY == 0);
+        loop {
+            let mail = fetch_mail();
             *MAIL.lock().unwrap() = mail;
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(2));
         }
     });
 }
@@ -760,13 +738,14 @@ fn draw(
         Calendar::Waiting => vec![Line::styled("Waiting for Calendar access…", dim)],
         Calendar::Denied => vec![
             Line::raw("No access to Calendar."),
-            Line::styled("Allow your terminal under System Settings →", dim),
-            Line::styled("Privacy & Security → Calendars, then restart it.", dim),
+            Line::styled("Allow Dashboard Agent under System Settings →", dim),
+            Line::styled("Privacy & Security → Calendars.", dim),
         ],
         Calendar::Refused(reason) => vec![
             Line::raw("macOS refused Calendar access:"),
             Line::styled(reason.as_str(), dim),
         ],
+        Calendar::NoAgent(reason) => vec![Line::styled(reason.as_str(), dim)],
     };
     if !lines.is_empty() {
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -832,7 +811,6 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
     let mut popup = Popup::None;
     // The cibus reminder stays quiet until this time (set when it is snoozed).
     let mut snoozed_until = 0;
-    let _access_request = request_calendar_access();
     let mut view = DayView { day: 0, rows_per_hour: 3, top_row: 9 * 3 + 1 };
     let mut calendar = fetch_calendar(view.day);
     let mut calendar_fetched = Instant::now();
@@ -841,9 +819,9 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
     loop {
         let apps = fetch_apps();
         // Events change rarely, so re-read them only every 30 seconds — or every
-        // tick while the permission prompt is still unanswered.
+        // tick while the agent is starting or its permission prompt is unanswered.
         let stale = calendar_fetched.elapsed() >= Duration::from_secs(30);
-        if stale || matches!(calendar, Calendar::Waiting | Calendar::Refused(_)) {
+        if stale || matches!(calendar, Calendar::Waiting | Calendar::Refused(_) | Calendar::NoAgent(_)) {
             calendar = fetch_calendar(view.day);
             calendar_fetched = Instant::now();
         }

@@ -3,6 +3,7 @@
 ## run
 
 ```sh
+./install-agent.sh   # once, and after changing the agent
 cargo run --release
 ```
 
