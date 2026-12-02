@@ -46,7 +46,7 @@ cat > "$app/Contents/Info.plist" <<'EOF'
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>The dashboard shows your day's events.</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>The dashboard asks Mail for its unread count.</string>
+    <string>The dashboard asks Mail for its unread count and files Cibus receipts.</string>
 </dict>
 </plist>
 EOF

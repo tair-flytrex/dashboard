@@ -297,26 +297,11 @@ fn cibus_file() -> PathBuf {
     PathBuf::from(home).join(".cache/dashboard/cibus-used.txt")
 }
 
-/// True if the file records today's date, i.e. today's cibus was used.
+/// True if the file records today's date, i.e. today's cibus was used. The
+/// agent writes it when the day's receipt arrives by mail.
 fn cibus_used_today() -> bool {
     let today = strftime("%Y-%m-%d", now());
     std::fs::read_to_string(cibus_file()).is_ok_and(|text| text.trim() == today)
-}
-
-fn mark_cibus_used() -> io::Result<()> {
-    let file = cibus_file();
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(file, format!("{}\n", strftime("%Y-%m-%d", now())))
-}
-
-/// Forgets today's date, if it is the one recorded.
-fn mark_cibus_unused() -> io::Result<()> {
-    if cibus_used_today() {
-        std::fs::remove_file(cibus_file())?;
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------- config
@@ -383,14 +368,56 @@ fn flash(first: Color, second: Color) -> Color {
     if (since_epoch.as_millis() / FLASH.as_millis()) % 2 == 0 { first } else { second }
 }
 
+/// A big letter, five rows tall, for `banner`. `#` marks the filled cells.
+/// Only the letters the cibus reminder needs; anything else is a gap.
+fn glyph(letter: char) -> [&'static str; 5] {
+    match letter {
+        'A' => [" ### ", "#   #", "#####", "#   #", "#   #"],
+        'B' => ["#### ", "#   #", "#### ", "#   #", "#### "],
+        'C' => [" ####", "#    ", "#    ", "#    ", " ####"],
+        'D' => ["#### ", "#   #", "#   #", "#   #", "#### "],
+        'E' => ["#####", "#    ", "#### ", "#    ", "#####"],
+        'I' => ["###", " # ", " # ", " # ", "###"],
+        'O' => [" ### ", "#   #", "#   #", "#   #", " ### "],
+        'S' => [" ####", "#    ", " ### ", "    #", "#### "],
+        'T' => ["#####", "  #  ", "  #  ", "  #  ", "  #  "],
+        'U' => ["#   #", "#   #", "#   #", "#   #", " ### "],
+        'Y' => ["#   #", " # # ", "  #  ", "  #  ", "  #  "],
+        '\'' => ["#", "#", " ", " ", " "],
+        '!' => ["#", "#", "#", " ", "#"],
+        _ => ["   ", "   ", "   ", "   ", "   "],
+    }
+}
+
+/// `text` in big block letters: five rows, all the same width.
+fn banner(text: &str) -> Vec<String> {
+    (0..5)
+        .map(|row| {
+            let letters: Vec<&str> = text.chars().map(|letter| glyph(letter)[row]).collect();
+            letters.join(" ").replace('#', "█")
+        })
+        .collect()
+}
+
+/// The cibus reminder's text as big letters, on as few lines as fit in
+/// `width` columns, with an empty row around each line.
+fn reminder_lines(width: usize) -> Vec<Line<'static>> {
+    let layouts: [&[&str]; 2] = [&["USE TODAY'S", "CIBUS!!"], &["USE", "TODAY'S", "CIBUS!!"]];
+    let fits = |layout: &&&[&str]| layout.iter().all(|text| banner(text)[0].chars().count() <= width);
+    let layout = layouts.iter().find(fits).unwrap_or(&layouts[1]);
+    let mut lines = vec![Line::raw("")];
+    for text in layout.iter() {
+        lines.extend(banner(text).into_iter().map(Line::raw));
+        lines.push(Line::raw(""));
+    }
+    lines
+}
+
 enum Popup {
     None,
     Keys,
-    /// Asks whether today's cibus was used.
-    Cibus,
     /// Nags, flashing, that today's cibus is still unused.
     CibusReminder,
-    Error(String),
 }
 
 fn now() -> i64 {
@@ -778,11 +805,11 @@ fn draw(
                 .collect(),
             " any key to close ",
         ),
-        Popup::Cibus => (" Cibus ", vec![Line::raw("Did you use today's cibus?")], " y yes · n no · esc cancel "),
         Popup::CibusReminder => {
-            (" Cibus ", vec![Line::raw("use today's cibus!!")], " y used it · esc snooze 10 min ")
+            // Room for the borders, the padding and a little air on each side.
+            let width = frame.area().width.saturating_sub(8) as usize;
+            (" Cibus ", reminder_lines(width), " esc snooze 10 min ")
         }
-        Popup::Error(message) => (" Error ", vec![Line::raw(message.as_str())], " any key to close "),
     };
     // The reminder flashes between red and orange; other popups keep the terminal's colours.
     let (style, hint_style) = if matches!(popup, Popup::CibusReminder) {
@@ -797,14 +824,19 @@ fn draw(
         .title_bottom(Line::styled(hint, hint_style))
         .padding(Padding::horizontal(1));
 
-    // Centered box sized to its content (borders and padding included).
-    let width = lines.iter().map(Line::width).max().unwrap_or(0).max(hint.len()) as u16 + 4;
+    // Centered box sized to its content (borders and padding included); the
+    // reminder gets wider margins and centred lines.
+    let reminder = matches!(popup, Popup::CibusReminder);
+    let block = if reminder { block.padding(Padding::horizontal(3)) } else { block };
+    let margin = if reminder { 8 } else { 4 };
+    let width = lines.iter().map(Line::width).max().unwrap_or(0).max(hint.len()) as u16 + margin;
     let [area] = Layout::vertical([Constraint::Length(lines.len() as u16 + 2)])
         .flex(Flex::Center)
         .areas(frame.area());
     let [area] = Layout::horizontal([Constraint::Length(width)]).flex(Flex::Center).areas(area);
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let text = Paragraph::new(lines).block(block);
+    frame.render_widget(if reminder { text.centered() } else { text }, area);
 }
 
 fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> io::Result<()> {
@@ -834,6 +866,10 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
         if cibus == Some(false) && due && matches!(popup, Popup::None) {
             popup = Popup::CibusReminder;
         }
+        // The receipt arrived while the reminder was up: nothing left to nag about.
+        if cibus != Some(false) && matches!(popup, Popup::CibusReminder) {
+            popup = Popup::None;
+        }
         let mail = MAIL.lock().unwrap().clone();
         terminal.draw(|frame| draw(frame, &apps, &calendar, &mut view, &mail, cibus, &popup))?;
 
@@ -859,44 +895,19 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
         // An open popup takes the key: it answers the question or closes the popup.
         match std::mem::replace(&mut popup, Popup::None) {
             Popup::None => {}
-            Popup::Cibus => {
-                // y records today, n forgets it, Esc cancels; any other key leaves
-                // the question open.
-                let saved = match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => mark_cibus_used(),
-                    KeyCode::Char('n') | KeyCode::Char('N') => mark_cibus_unused(),
-                    KeyCode::Esc => Ok(()),
-                    _ => {
-                        popup = Popup::Cibus;
-                        continue;
-                    }
-                };
-                if let Err(err) = saved {
-                    popup = Popup::Error(format!("Could not save: {err}"));
-                }
-                continue;
-            }
             Popup::CibusReminder => {
-                // y records today, Esc snoozes; any other key leaves the reminder up.
+                // Esc snoozes; any other key leaves the reminder up.
                 match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        if let Err(err) = mark_cibus_used() {
-                            // The failed save would otherwise bring the reminder straight back.
-                            snoozed_until = now() + SNOOZE;
-                            popup = Popup::Error(format!("Could not save: {err}"));
-                        }
-                    }
                     KeyCode::Esc => snoozed_until = now() + SNOOZE,
                     _ => popup = Popup::CibusReminder,
                 }
                 continue;
             }
-            Popup::Keys | Popup::Error(_) => continue,
+            Popup::Keys => continue,
         }
 
         match key.code {
             KeyCode::Char('?') => popup = Popup::Keys,
-            KeyCode::Char('c') if working_day => popup = Popup::Cibus,
             KeyCode::Char('q') | KeyCode::Esc => break,
             // The calendar: another day, scroll, zoom.
             KeyCode::Left | KeyCode::Right | KeyCode::Char('t') => {
@@ -938,12 +949,11 @@ Settings are read from ~/.config/dashboard/config.yml:
 
 Press ? while running to list the keys.";
 
-const KEYS: [(&str, &str); 7] = [
+const KEYS: [(&str, &str); 6] = [
     ("← / →", "calendar: previous / next day"),
     ("t", "calendar: back to today"),
     ("↑ / ↓", "calendar: scroll"),
     ("+ / -", "calendar: more / fewer rows per hour"),
-    ("c", "set today's cibus used / unused"),
     ("?", "show this list"),
     ("q / Esc", "quit")
 ];
@@ -991,5 +1001,20 @@ fn main() {
     if let Err(err) = result {
         eprintln!("dashboard: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminder_fits() {
+        for width in [80, 50, 40] {
+            let lines = reminder_lines(width);
+            assert!(lines.iter().all(|line| line.width() <= width));
+        }
+        assert_eq!(reminder_lines(80).len(), 13);
+        assert_eq!(reminder_lines(50).len(), 19);
     }
 }
