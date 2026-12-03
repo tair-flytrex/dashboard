@@ -1,10 +1,12 @@
 #!/bin/sh
-# Builds Dashboard Agent.app — the background app that holds the Calendar and
-# Mail permissions for the dashboard — and installs it in ~/Applications.
+# Builds Dashboard Agent.app — the background app that holds the Calendar, Mail
+# and Accessibility permissions for the dashboard — and installs it in
+# ~/Applications.
 #
 # Run it once, and again after changing src/bin/dashboard-agent.rs. The app is
 # signed ad hoc, so macOS ties its permissions to the exact binary: a changed
-# agent asks for Calendar and Mail access again. An unchanged one is left alone.
+# agent asks for Calendar, Mail and Accessibility access again. An unchanged
+# one is left alone.
 set -eu
 cd "$(dirname "$0")"
 

@@ -1,5 +1,6 @@
 //! Dashboard Agent: the background app that holds the macOS permissions for
-//! Calendar and Mail, so the terminal running `dashboard` needs none.
+//! Calendar, Mail and Accessibility, so the terminal running `dashboard`
+//! needs none.
 //!
 //! It runs from `Dashboard Agent.app` (see `install-agent.sh`), started by the
 //! dashboard, and answers it over a Unix socket. One request per connection,
@@ -11,6 +12,10 @@
 //!                         or `waiting`, `denied`, `refused REASON`.
 //!   `mail`                `checking`, `not-running`, `unread COUNT` or
 //!                         `failed REASON`.
+//!   `slack`               `checking`, `no-access`, `not-running` or
+//!                         `badge TEXT`: the badge on Slack's Dock icon, a
+//!                         count of mentions and direct messages, `•` for
+//!                         other unread messages, or nothing at all.
 //!
 //! It also watches the inbox for Cibus receipts: one saying the workplace paid
 //! the daily ₪40 records that day's cibus as used (in the file the dashboard
@@ -27,11 +32,17 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
+use core_foundation::array::CFArray;
+use core_foundation::base::{CFType, CFTypeRef, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::string::{CFString, CFStringRef};
 use objc2::rc::Retained;
 use objc2::runtime::Bool;
 use objc2_core_graphics::CGColor;
 use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventStore};
-use objc2_foundation::{NSDate, NSError};
+use objc2_app_kit::NSRunningApplication;
+use objc2_foundation::{NSDate, NSError, NSString};
 
 /// Must match `agent_socket` in the dashboard.
 fn socket_file() -> PathBuf {
@@ -212,6 +223,111 @@ fn watch_mail() {
     });
 }
 
+// ---------------------------------------------------------------- slack
+
+/// The latest answer to `slack`, kept fresh by `watch_slack`.
+static SLACK: Mutex<String> = Mutex::new(String::new());
+
+// The Accessibility API: how one app reads another's interface.
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCopyAttributeValue(element: CFTypeRef, attribute: CFStringRef, value: *mut CFTypeRef) -> i32;
+}
+
+/// Whether macOS lets us use the Accessibility API. With `prompt`, macOS
+/// asks the user to allow it, if it is not allowed yet.
+fn accessibility_allowed(prompt: bool) -> bool {
+    let key = CFString::from_static_string("AXTrustedCheckOptionPrompt");
+    let value = if prompt { CFBoolean::true_value() } else { CFBoolean::false_value() };
+    let options = CFDictionary::from_CFType_pairs(&[(key, value)]);
+    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0 }
+}
+
+/// One attribute of an interface element, if it has it.
+fn attribute(element: &CFType, name: &'static str) -> Option<CFType> {
+    let name = CFString::from_static_string(name);
+    let mut value: CFTypeRef = std::ptr::null();
+    let error = unsafe {
+        AXUIElementCopyAttributeValue(element.as_CFTypeRef(), name.as_concrete_TypeRef(), &mut value)
+    };
+    (error == 0 && !value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
+}
+
+/// The elements inside an interface element.
+fn children(element: &CFType) -> Vec<CFType> {
+    let Some(list) = attribute(element, "AXChildren").and_then(|list| list.downcast_into::<CFArray>())
+    else {
+        return Vec::new();
+    };
+    list.iter().map(|item| unsafe { CFType::wrap_under_get_rule(*item) }).collect()
+}
+
+/// The Dock as an interface element, if it is running.
+fn dock() -> Option<CFType> {
+    let pid = objc2::rc::autoreleasepool(|_| {
+        let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+            "com.apple.dock",
+        ));
+        apps.iter().next().map(|app| app.processIdentifier())
+    })?;
+    let dock = unsafe { AXUIElementCreateApplication(pid) };
+    (!dock.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(dock) })
+}
+
+/// The answer to `slack`, read off Slack's icon in the Dock: the Dock holds
+/// a list of icons, each with a title and, when it is badged, a status label.
+fn fetch_slack() -> String {
+    if !accessibility_allowed(false) {
+        return "no-access".to_string();
+    }
+    let icons = dock().iter().flat_map(children).flat_map(|list| children(&list)).collect::<Vec<_>>();
+    let text = |icon: &CFType, name| {
+        attribute(icon, name).and_then(|value| value.downcast_into::<CFString>()).map(|text| text.to_string())
+    };
+    let Some(slack) = icons.iter().find(|icon| text(icon, "AXTitle").as_deref() == Some("Slack")) else {
+        return "not-running".to_string();
+    };
+    // An icon kept in the Dock is there whether or not its app runs.
+    let running = attribute(slack, "AXIsApplicationRunning").and_then(|value| value.downcast_into::<CFBoolean>());
+    if running.is_some_and(|running| running == CFBoolean::false_value()) {
+        return "not-running".to_string();
+    }
+    format!("badge {}", one_line(&text(slack, "AXStatusLabel").unwrap_or_default())).trim_end().to_string()
+}
+
+/// Given as the only argument, the agent just reports, by its exit status,
+/// whether it may use the Accessibility API.
+const ACCESS_CHECK: &str = "--accessibility-allowed";
+
+/// True if Accessibility access was given since we started. A running
+/// process goes on being told it has none, so the one to ask is a new one.
+fn accessibility_allowed_since() -> bool {
+    let Ok(agent) = std::env::current_exe() else { return false };
+    Command::new(agent).arg(ACCESS_CHECK).status().is_ok_and(|status| status.success())
+}
+
+/// Keeps `SLACK` fresh from a background thread: the Dock answers when it
+/// gets to it, which must not hold up requests. Asks for Accessibility
+/// access first, if we do not have it; once it is given, quits, for the
+/// dashboard to start an agent that can use it.
+fn watch_slack() {
+    *SLACK.lock().unwrap() = "checking".to_string();
+    let allowed = accessibility_allowed(true);
+    std::thread::spawn(move || {
+        loop {
+            if !allowed && accessibility_allowed_since() {
+                let _ = std::fs::remove_file(socket_file());
+                std::process::exit(0);
+            }
+            let slack = fetch_slack();
+            *SLACK.lock().unwrap() = slack;
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
 // ---------------------------------------------------------------- cibus
 
 /// The workplace's daily share; a receipt counts when it paid exactly this.
@@ -338,6 +454,14 @@ fn take_receipt(message: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Prints what the Dock says about Slack. It needs Accessibility access
+    /// for the terminal: `cargo test -- --ignored --nocapture slack`.
+    #[test]
+    #[ignore]
+    fn slack() {
+        println!("slack: {}", fetch_slack());
+    }
+
     /// The parts of a real receipt that matter, as they come in the source.
     fn receipt(day: &str, workplace: &str) -> String {
         format!(
@@ -379,6 +503,7 @@ fn answer(request: &str) -> String {
             _ => "refused bad request\n".to_string(),
         },
         ["mail"] => format!("{}\n", MAIL.lock().unwrap()),
+        ["slack"] => format!("{}\n", SLACK.lock().unwrap()),
         _ => "failed bad request\n".to_string(),
     }
 }
@@ -392,6 +517,9 @@ fn serve(stream: UnixStream) -> std::io::Result<()> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(ACCESS_CHECK) {
+        std::process::exit(if accessibility_allowed(false) { 0 } else { 1 });
+    }
     let socket = socket_file();
     // Another agent is already answering: leave it to it.
     if UnixStream::connect(&socket).is_ok() {
@@ -414,6 +542,7 @@ fn main() {
 
     let _access_request = request_calendar_access();
     watch_mail();
+    watch_slack();
 
     static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
     *LAST_REQUEST.lock().unwrap() = Some(Instant::now());

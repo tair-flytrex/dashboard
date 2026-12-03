@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -251,7 +252,7 @@ enum Mail {
     Failed(String),
 }
 
-/// The latest answer from `watch_mail`.
+/// The latest answer from `watch_mail_and_slack`.
 static MAIL: Mutex<Mail> = Mutex::new(Mail::Checking);
 
 /// The agent's latest word on Mail.app; it does the asking and the syncing.
@@ -273,16 +274,365 @@ fn fetch_mail() -> Mail {
     }
 }
 
-/// Keeps `MAIL` fresh from a background thread. Asking this often also tells
-/// the agent that a dashboard is still running: it quits when nobody asks.
-fn watch_mail() {
+/// Keeps `MAIL` and `SLACK` fresh from a background thread. Asking this often
+/// also tells the agent that a dashboard is still running: it quits when
+/// nobody asks.
+fn watch_mail_and_slack() {
     std::thread::spawn(|| {
         loop {
             let mail = fetch_mail();
             *MAIL.lock().unwrap() = mail;
+            let slack = fetch_slack();
+            *SLACK.lock().unwrap() = slack;
             std::thread::sleep(Duration::from_secs(2));
         }
     });
+}
+
+// ---------------------------------------------------------------- slack
+
+#[derive(Clone)]
+enum Slack {
+    /// The first answer has not come back yet.
+    Checking,
+    /// The agent may not use the Accessibility API, which it reads the Dock with.
+    NoAccess,
+    NotRunning,
+    /// The badge on Slack's Dock icon: a count of mentions and direct
+    /// messages, "•" for other unread messages, or nothing.
+    Badge(String),
+    Failed(String),
+}
+
+impl Slack {
+    /// How many mentions and direct messages wait, going by the badge.
+    fn mentions(&self) -> u32 {
+        match self {
+            Slack::Badge(badge) => badge.parse().unwrap_or(0),
+            _ => 0,
+        }
+    }
+}
+
+/// The latest answer from `watch_mail_and_slack`.
+static SLACK: Mutex<Slack> = Mutex::new(Slack::Checking);
+
+/// The agent's latest word on Slack's Dock icon.
+fn fetch_slack() -> Slack {
+    let answer = match ask_agent("slack") {
+        Ok(answer) => answer,
+        Err(reason) => return Slack::Failed(reason),
+    };
+    let answer = answer.trim();
+    match answer.split_once(' ').unwrap_or((answer, "")) {
+        ("checking", _) => Slack::Checking,
+        ("no-access", _) => Slack::NoAccess,
+        ("not-running", _) => Slack::NotRunning,
+        ("badge", badge) => Slack::Badge(badge.to_string()),
+        // An agent from before it knew about Slack.
+        ("failed", "bad request") => Slack::Failed("Update the agent: run ./install-agent.sh".into()),
+        _ => Slack::Failed(format!("Unexpected answer from Dashboard Agent: {answer}")),
+    }
+}
+
+// ---------------------------------------------------------------- docker
+
+#[derive(Clone)]
+struct Container {
+    name: String,
+    image: String,
+    /// As `docker ps` words it: "Up 2 hours (healthy)".
+    status: String,
+    /// As `docker ps` words them: "0.0.0.0:8080->80/tcp, 443/tcp".
+    ports: String,
+    /// "1.25%" and "120MiB"; empty until the first `docker stats` comes back.
+    cpu: String,
+    memory: String,
+}
+
+#[derive(Clone)]
+enum Docker {
+    /// The first answer has not come back yet.
+    Checking,
+    /// The running containers, by name.
+    Containers(Vec<Container>),
+    Failed(String),
+}
+
+/// The latest answer from `watch_docker`.
+static DOCKER: Mutex<Docker> = Mutex::new(Docker::Checking);
+
+/// Runs `docker` with `args` and returns what it printed, or why it failed.
+fn docker(args: &[&str]) -> Result<String, String> {
+    match Command::new("docker").args(args).output() {
+        Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Ok(output) => {
+            let error = String::from_utf8_lossy(&output.stderr);
+            if error.contains("Cannot connect to the Docker daemon") {
+                return Err("Docker is not running.".into());
+            }
+            Err(error.trim().lines().last().unwrap_or("docker failed").to_string())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err("Docker is not installed.".into()),
+        Err(err) => Err(format!("docker: {err}")),
+    }
+}
+
+/// The running containers, by name, without their CPU and memory use.
+fn fetch_containers() -> Result<Vec<Container>, String> {
+    let answer = docker(&["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"])?;
+    let mut containers: Vec<Container> = answer
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t').map(str::to_string);
+            Some(Container {
+                name: fields.next()?,
+                image: fields.next()?,
+                status: fields.next()?,
+                ports: fields.next()?,
+                cpu: String::new(),
+                memory: String::new(),
+            })
+        })
+        .collect();
+    containers.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(containers)
+}
+
+/// Each running container's CPU and memory use, by container name.
+fn fetch_usage() -> Result<HashMap<String, (String, String)>, String> {
+    let answer = docker(&["stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"])?;
+    let usage = answer.lines().filter_map(|line| {
+        let mut fields = line.split('\t');
+        let (name, cpu, memory) = (fields.next()?, fields.next()?, fields.next()?);
+        // "120MiB / 7.6GiB": the limit is left out.
+        let memory = memory.split(" / ").next().unwrap_or(memory);
+        Some((name.to_string(), (cpu.to_string(), memory.to_string())))
+    });
+    Ok(usage.collect())
+}
+
+/// Keeps `DOCKER` fresh from a background thread: `docker stats` measures for
+/// a second or two before it answers. The list is published before that, with
+/// the last known figures, so a new container shows up without the wait.
+fn watch_docker() {
+    std::thread::spawn(|| {
+        let mut usage = HashMap::new();
+        let publish = |containers: &[Container], usage: &HashMap<String, (String, String)>| {
+            let mut containers = containers.to_vec();
+            for container in &mut containers {
+                if let Some((cpu, memory)) = usage.get(&container.name) {
+                    (container.cpu, container.memory) = (cpu.clone(), memory.clone());
+                }
+            }
+            *DOCKER.lock().unwrap() = Docker::Containers(containers);
+        };
+        loop {
+            match fetch_containers() {
+                Ok(containers) => {
+                    publish(&containers, &usage);
+                    if !containers.is_empty()
+                        && let Ok(fresh) = fetch_usage()
+                    {
+                        usage = fresh;
+                        publish(&containers, &usage);
+                    }
+                }
+                Err(reason) => *DOCKER.lock().unwrap() = Docker::Failed(reason),
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
+/// The ports a container publishes on the host, as ":22 :8080", from the way
+/// `docker ps` words them ("10.0.0.1:22->22/tcp, [::]:8080->80/tcp, 443/tcp").
+fn published_ports(ports: &str) -> String {
+    let mut published: Vec<String> = Vec::new();
+    for port in ports.split(", ") {
+        let Some((host, _)) = port.split_once("->") else { continue };
+        let port = format!(":{}", host.rsplit(':').next().unwrap_or(host));
+        if !published.contains(&port) {
+            published.push(port);
+        }
+    }
+    published.join(" ")
+}
+
+/// A container's two lines in the Docker panel, `width` cells wide: a dot
+/// for its health, its name and how long it has been up; then, dimmed, its
+/// CPU and memory use, published ports and image.
+fn container_lines(container: &Container, width: usize) -> [Line<'static>; 2] {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let status = container.status.as_str();
+    let color = if status.contains("unhealthy") || status.starts_with("Restarting") {
+        Color::Red
+    } else if status.contains("Paused") || status.contains("starting") {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    let up = status.strip_prefix("Up ").unwrap_or(status).replace(" (healthy)", "");
+    // "● name", at least one space, then `up` against the right edge.
+    let name = visual(&container.name, width.saturating_sub(up.chars().count() + 3));
+    let gap = width.saturating_sub(2 + name.chars().count() + up.chars().count());
+    let first = Line::from(vec![
+        Span::styled("● ", Style::new().fg(color)),
+        Span::styled(name, Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(up, dim),
+    ]);
+    // The image comes last: it is the longest, and the first to be cut off.
+    let ports = published_ports(&container.ports);
+    let details = [container.cpu.as_str(), &container.memory, &ports, &container.image];
+    let details: Vec<&str> = details.into_iter().filter(|detail| !detail.is_empty()).collect();
+    let second = format!("  {}", visual(&details.join(" · "), width.saturating_sub(2)));
+    [first, Line::styled(second, dim)]
+}
+
+// ---------------------------------------------------------------- media
+
+/// What the system's "Now Playing" holds: the last thing an app played,
+/// whether a song in a music app or a video in a browser.
+#[derive(Clone)]
+struct Track {
+    /// The app playing it.
+    app: String,
+    playing: bool,
+    title: String,
+    artist: String,
+    album: String,
+    /// In seconds; live streams have none.
+    duration: Option<f64>,
+    /// Seconds into the track at `fetched`.
+    position: Option<f64>,
+    fetched: Instant,
+}
+
+#[derive(Clone)]
+enum Media {
+    /// The first answer has not come back yet.
+    Checking,
+    Nothing,
+    Track(Track),
+    Failed(String),
+}
+
+/// The latest answer from `watch_media`.
+static MEDIA: Mutex<Media> = Mutex::new(Media::Checking);
+
+/// Reads the system's "Now Playing" — what Control Centre shows — and returns
+/// `unavailable`, `nothing`, or these fields with unit separators between:
+/// app, playing 1/0, title, artist, album, duration, position.
+///
+/// macOS keeps this in the private MediaRemote framework and answers only
+/// Apple's own programs, so the asking is done by `osascript`, in JavaScript.
+/// It needs no permission. Being private, it may change with a macOS update.
+const MEDIA_SCRIPT: &str = r#"function run() {
+    ObjC.import("Foundation");
+    $.NSBundle.bundleWithPath("/System/Library/PrivateFrameworks/MediaRemote.framework/").load;
+    const request = $.NSClassFromString("MRNowPlayingRequest");
+    if (request.isNil()) return "unavailable";
+    const item = request.localNowPlayingItem;
+    if (item.isNil() || item.nowPlayingInfo.isNil()) return "nothing";
+    const info = item.nowPlayingInfo;
+    const field = (name) => {
+        const found = info.objectForKey("kMRMediaRemoteNowPlayingInfo" + name);
+        return found.isNil() ? "" : found;
+    };
+    const text = (name) => String(ObjC.unwrap(field(name)));
+    const playing = request.localIsPlaying;
+    let position = field("ElapsedTime") === "" ? "" : Number(text("ElapsedTime"));
+    const stamp = field("Timestamp");
+    if (position !== "" && playing && stamp !== "") {
+        const rate = field("PlaybackRate") === "" ? 1 : Number(text("PlaybackRate"));
+        position += (Date.now() / 1000 - stamp.timeIntervalSince1970) * rate;
+    }
+    const client = request.localNowPlayingPlayerPath.client;
+    const app = client.isNil() || client.displayName.isNil() ? "" : ObjC.unwrap(client.displayName);
+    const fields = [app, playing ? 1 : 0, text("Title"), text("Artist"), text("Album"), text("Duration"), position];
+    return fields.join("\x1f");
+}"#;
+
+fn fetch_media() -> Media {
+    let output = match Command::new("/usr/bin/osascript").args(["-l", "JavaScript", "-e", MEDIA_SCRIPT]).output() {
+        Ok(output) => output,
+        Err(err) => return Media::Failed(format!("osascript: {err}")),
+    };
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Media::Failed(error.trim().lines().last().unwrap_or("osascript failed").to_string());
+    }
+    let answer = String::from_utf8_lossy(&output.stdout);
+    let answer = answer.trim_end_matches('\n');
+    let fields: Vec<&str> = answer.split('\u{1f}').collect();
+    match fields[..] {
+        ["nothing"] => Media::Nothing,
+        ["unavailable"] => Media::Failed("This macOS does not tell what is playing.".into()),
+        [app, playing, title, artist, album, duration, position] => Media::Track(Track {
+            app: app.to_string(),
+            playing: playing == "1",
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration: duration.parse().ok().filter(|seconds| *seconds > 0.0),
+            position: position.parse().ok(),
+            fetched: Instant::now(),
+        }),
+        _ => Media::Failed("Unexpected answer about what is playing.".into()),
+    }
+}
+
+/// Keeps `MEDIA` fresh from a background thread.
+fn watch_media() {
+    std::thread::spawn(|| {
+        loop {
+            let media = fetch_media();
+            *MEDIA.lock().unwrap() = media;
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// Seconds as "3:07", or "1:02:03" from an hour on.
+fn clock(seconds: f64) -> String {
+    let seconds = seconds.max(0.0) as u64;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
+}
+
+/// A track's lines in the media panel, `width` cells wide: its title, after
+/// a mark for playing or paused; artist and album, if it names any; and, if
+/// its length is known, a progress bar between the time played and the
+/// length. `position` is how far in it is now.
+fn track_lines(track: &Track, position: Option<f64>, width: usize) -> Vec<Line<'static>> {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let (mark, color) = if track.playing { ("▶ ", Color::Green) } else { ("‖ ", Color::Yellow) };
+    let room = width.saturating_sub(2);
+    let title = if track.title.is_empty() { "Untitled" } else { track.title.as_str() };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(mark, Style::new().fg(color)),
+        Span::styled(visual(title, room), bold),
+    ])];
+    let by: Vec<&str> = [track.artist.as_str(), &track.album].into_iter().filter(|part| !part.is_empty()).collect();
+    if !by.is_empty() {
+        lines.push(Line::styled(format!("  {}", visual(&by.join(" · "), room)), dim));
+    }
+    if let (Some(duration), Some(position)) = (track.duration, position) {
+        let position = position.clamp(0.0, duration);
+        let (played, length) = (clock(position), clock(duration));
+        // "  played ━━━━──── length"
+        let bar = room.saturating_sub(played.len() + length.len() + 2);
+        let filled = ((position / duration) * bar as f64).round() as usize;
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {played} "), dim),
+            Span::styled("━".repeat(filled), Style::new().fg(color)),
+            Span::styled("─".repeat(bar - filled), dim),
+            Span::styled(format!(" {length}"), dim),
+        ]));
+    }
+    lines
 }
 
 // ---------------------------------------------------------------- cibus
@@ -359,7 +709,7 @@ fn load_config() -> Result<Config, String> {
 /// How long Esc silences the cibus reminder.
 const SNOOZE: i64 = 10 * 60;
 
-/// How often a flashing panel (cibus reminder, unread mail) switches colour.
+/// How often a flashing panel (cibus reminder, unread mail, Slack mentions) switches colour.
 const FLASH: Duration = Duration::from_millis(500);
 
 /// The colour a flashing panel shows right now: `first` and `second` in turn.
@@ -695,14 +1045,19 @@ fn draw_day(buf: &mut Buffer, area: Rect, events: &[CalendarEvent], view: &mut D
     }
 }
 
-/// Draws the windows, calendar and mail panels, with any open popup on top.
-/// `cibus` is `None` on non-working days, otherwise whether today's was used.
+/// Draws the windows, Docker, media, calendar, mail and Slack panels, with any open
+/// popup on top. `cibus` is `None` on non-working days, otherwise whether today's
+/// was used.
+#[allow(clippy::too_many_arguments)]
 fn draw(
     frame: &mut Frame,
     apps: &[App],
+    docker: &Docker,
+    media: &Media,
     calendar: &Calendar,
     view: &mut DayView,
     mail: &Mail,
+    slack: &Slack,
     cibus: Option<bool>,
     popup: &Popup,
 ) {
@@ -712,15 +1067,43 @@ fn draw(
 
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(40), Constraint::Fill(1)]).areas(frame.area());
-    // The mail panel is one line of text plus its borders.
-    let [right, mail_area] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(right);
+    // The mail and Slack panels, side by side, are one line of text plus
+    // their borders.
+    let [right, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(right);
+    let [mail_area, slack_area] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
+
+    // The Docker panel is as tall as its text (two lines per container) plus
+    // its borders, on at most half of the column.
+    let docker_rows = match docker {
+        Docker::Containers(containers) if !containers.is_empty() => containers.len() as u16 * 2,
+        _ => 1,
+    };
+    // The media panel, at the bottom, is as tall as its text plus its borders.
+    // Borders and padding take four cells of a panel's width.
+    let width = left.width.saturating_sub(4) as usize;
+    let (media_title, media_lines): (Vec<Span>, Vec<Line>) = match media {
+        Media::Checking => (Vec::new(), vec![Line::styled("Checking what is playing…", dim)]),
+        Media::Nothing => (Vec::new(), vec![Line::styled("Nothing is playing.", dim)]),
+        Media::Failed(reason) => (Vec::new(), vec![Line::styled(reason.as_str(), dim)]),
+        Media::Track(track) => {
+            // A playing track has moved on since it was read.
+            let moved = if track.playing { track.fetched.elapsed().as_secs_f64() } else { 0.0 };
+            let position = track.position.map(|position| position + moved);
+            let app = if track.app.is_empty() { Vec::new() } else { vec![Span::styled(format!("· {} ", track.app), dim)] };
+            (app, track_lines(track, position, width))
+        }
+    };
+    let [left, docker_area, media_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length((docker_rows + 2).min(left.height / 2)),
+        Constraint::Length(media_lines.len() as u16 + 2),
+    ])
+    .areas(left);
 
     // Open windows
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .title(Line::styled(" Open Windows ", bold))
-        .title_bottom(Line::styled(" q quit · ? keys ", dim))
         .padding(Padding::horizontal(1));
     let lines: Vec<Line> = if apps.is_empty() {
         vec![Line::styled("No windows found.", dim)]
@@ -736,6 +1119,35 @@ fn draw(
             .collect()
     };
     frame.render_widget(Paragraph::new(lines).block(block), left);
+
+    // Docker: the running containers
+    let mut title = vec![Span::styled(" Docker ", bold)];
+    let lines: Vec<Line> = match docker {
+        Docker::Checking => vec![Line::styled("Checking Docker…", dim)],
+        Docker::Failed(reason) => vec![Line::styled(reason.as_str(), dim)],
+        Docker::Containers(containers) if containers.is_empty() => {
+            vec![Line::styled("No running containers.", dim)]
+        }
+        Docker::Containers(containers) => {
+            title.push(Span::styled(format!("({}) ", containers.len()), dim));
+            containers.iter().flat_map(|container| container_lines(container, width)).collect()
+        }
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(Line::from(title))
+        .padding(Padding::horizontal(1));
+    frame.render_widget(Paragraph::new(lines).block(block), docker_area);
+
+    // Media: what is playing, and in which app
+    let mut title = vec![Span::styled(" Now Playing ", bold)];
+    title.extend(media_title);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(Line::from(title))
+        .title_bottom(Line::styled(" q quit · ? keys ", dim))
+        .padding(Padding::horizontal(1));
+    frame.render_widget(Paragraph::new(media_lines).block(block), media_area);
 
     // The calendar: one day's events
     let date = strftime("%a %-d %b", day_bounds(view.day).0);
@@ -793,6 +1205,29 @@ fn draw(
         .padding(Padding::horizontal(1));
     frame.render_widget(Paragraph::new(line).block(block), mail_area);
 
+    // Slack: the whole panel flashes magenta and yellow over mentions and
+    // direct messages, and just turns magenta over other unread messages.
+    let (line, style) = match slack {
+        Slack::Checking => (Line::styled("Checking Slack…", dim), Style::new()),
+        Slack::NoAccess => (Line::styled("Needs Accessibility access.", dim), Style::new()),
+        Slack::NotRunning => (Line::styled("Slack is not running.", dim), Style::new()),
+        Slack::Failed(reason) => (Line::styled(reason.as_str(), dim), Style::new()),
+        Slack::Badge(badge) if badge.is_empty() => (Line::raw("nothing new"), Style::new()),
+        Slack::Badge(_) => match slack.mentions() {
+            0 => (Line::raw("unread messages"), Style::new().fg(Color::Magenta)),
+            count => {
+                let text = if count == 1 { "1 new message!".to_string() } else { format!("{count} new messages!") };
+                (Line::styled(text, bold), Style::new().fg(flash(Color::Magenta, Color::Yellow)))
+            }
+        },
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .style(style)
+        .title(Line::styled(" Slack ", bold))
+        .padding(Padding::horizontal(1));
+    frame.render_widget(Paragraph::new(line).block(block), slack_area);
+
     // Popup: (title, lines, hint)
     let (title, lines, hint): (&str, Vec<Line>, &str) = match popup {
         Popup::None => return,
@@ -846,7 +1281,9 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
     let mut view = DayView { day: 0, rows_per_hour: 3, top_row: 9 * 3 + 1 };
     let mut calendar = fetch_calendar(view.day);
     let mut calendar_fetched = Instant::now();
-    watch_mail();
+    watch_mail_and_slack();
+    watch_docker();
+    watch_media();
 
     loop {
         let apps = fetch_apps();
@@ -871,12 +1308,16 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
             popup = Popup::None;
         }
         let mail = MAIL.lock().unwrap().clone();
-        terminal.draw(|frame| draw(frame, &apps, &calendar, &mut view, &mail, cibus, &popup))?;
+        let slack = SLACK.lock().unwrap().clone();
+        let docker = DOCKER.lock().unwrap().clone();
+        let media = MEDIA.lock().unwrap().clone();
+        terminal.draw(|frame| draw(frame, &apps, &docker, &media, &calendar, &mut view, &mail, &slack, cibus, &popup))?;
 
         // Wait for a key, a resize, or the refresh interval — whichever comes first.
         // Flashing panels redraw faster, to keep their flashing even.
-        let flashing =
-            matches!(popup, Popup::CibusReminder) || matches!(mail, Mail::Unread(1..));
+        let flashing = matches!(popup, Popup::CibusReminder)
+            || matches!(mail, Mail::Unread(1..))
+            || slack.mentions() > 0;
         let wait = if flashing { interval.min(FLASH / 2) } else { interval };
         if !event::poll(wait)? {
             continue;
@@ -1007,6 +1448,58 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_panel() {
+        assert_eq!(published_ports("10.0.0.1:22->22/tcp, 0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 443/tcp"), ":22 :8080");
+        assert_eq!(published_ports(""), "");
+        let container = Container {
+            name: "board-simulator-board-1".into(),
+            image: "debian:bookworm-slim".into(),
+            status: "Up 24 minutes (healthy)".into(),
+            ports: "10.0.0.1:22->22/tcp".into(),
+            cpu: "1.25%".into(),
+            memory: "120MiB".into(),
+        };
+        for width in [60, 30, 12] {
+            let [first, second] = container_lines(&container, width);
+            assert!(first.width() <= width && second.width() <= width);
+        }
+        let [first, second] = container_lines(&container, 40);
+        assert_eq!(first.to_string(), "● board-simulator-board-1     24 minutes");
+        assert_eq!(second.to_string(), "  1.25% · 120MiB · :22 · debian:bookworm");
+    }
+
+    #[test]
+    fn media_panel() {
+        assert_eq!(clock(187.9), "3:07");
+        assert_eq!(clock(3723.0), "1:02:03");
+        let mut track = Track {
+            app: "Spotify".into(),
+            playing: true,
+            title: "Honey Pie - Remastered 2009".into(),
+            artist: "The Beatles".into(),
+            album: "The Beatles (Remastered 2009)".into(),
+            duration: Some(160.0),
+            position: Some(40.0),
+            fetched: Instant::now(),
+        };
+        let text = |track: &Track, position, width| -> Vec<String> {
+            track_lines(track, position, width).iter().map(Line::to_string).collect()
+        };
+        assert_eq!(
+            text(&track, Some(40.0), 30),
+            ["▶ Honey Pie - Remastered 2009", "  The Beatles · The Beatles (R", "  0:40 ━━━━━───────────── 2:40"]
+        );
+        // Past the end (a stale reading) the bar is full, not longer.
+        assert_eq!(text(&track, Some(999.0), 30)[2], "  2:40 ━━━━━━━━━━━━━━━━━━ 2:40");
+        for width in [60, 30, 8, 0] {
+            assert!(track_lines(&track, Some(40.0), width).iter().all(|line| line.width() <= width.max(14)));
+        }
+        // A live stream in a browser: no artist, no length.
+        (track.artist, track.album, track.duration) = (String::new(), String::new(), None);
+        assert_eq!(text(&track, None, 30).len(), 1);
+    }
 
     #[test]
     fn reminder_fits() {
