@@ -55,6 +55,11 @@ EOF
 
 codesign --force --sign - "$app"
 
+# Forget the old agent's Accessibility access. Otherwise System Settings goes
+# on showing it switched on, but for the old binary: the new agent is refused,
+# and is not asked about again. Forgotten, the new agent asks afresh.
+tccutil reset Accessibility local.dashboard.agent >/dev/null || true
+
 # Stop the old agent; the dashboard starts the new one when it next asks.
 pkill -x dashboard-agent || true
 
