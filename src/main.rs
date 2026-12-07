@@ -594,45 +594,87 @@ fn watch_media() {
     });
 }
 
-/// Seconds as "3:07", or "1:02:03" from an hour on.
-fn clock(seconds: f64) -> String {
-    let seconds = seconds.max(0.0) as u64;
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
+/// How many lines of text the media panel has room for: a whole track's
+/// (see `track_lines`).
+const MEDIA_ROWS: u16 = 3;
+
+/// How often text too long for its line moves on by a letter.
+const MARQUEE: Duration = Duration::from_millis(250);
+
+/// How many steps such text stands still at its beginning, each time round.
+const MARQUEE_REST: usize = 8;
+
+/// What goes between the end of such text and its beginning coming round.
+const MARQUEE_GAP: &str = "   ·   ";
+
+/// How many steps of `MARQUEE` have passed, for `marquee`.
+fn marquee_step() -> usize {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    (since_epoch.as_millis() / MARQUEE.as_millis()) as usize
+}
+
+/// How many letters `text` goes through each time round on a line of `width`
+/// cells, the gap included; 0 if it fits and so stays as it is.
+fn marquee_letters(text: &str, width: usize) -> usize {
+    if text.chars().map(|letter| letter.width().unwrap_or(0)).sum::<usize>() <= width {
+        return 0;
+    }
+    text.chars().count() + MARQUEE_GAP.chars().count()
+}
+
+/// How many letters text of `letters` letters (see `marquee_letters`) has
+/// moved on by `step`: one a step, after a rest each time it is round.
+fn marquee_moved(step: usize, letters: usize) -> usize {
+    let round = letters + MARQUEE_REST;
+    step / round * letters + (step % round).saturating_sub(MARQUEE_REST)
+}
+
+/// `text` as it shows on a line of `width` cells, and whether it moves. Text
+/// that fits stays as it is. Longer text goes round and round, and shows as
+/// it is after moving on `moved` letters (see `marquee_moved`). Lines given
+/// the same `moved` move, and rest, on the same steps.
+fn marquee(text: &str, width: usize, moved: usize) -> (String, bool) {
+    if marquee_letters(text, width) == 0 {
+        return (visual(text, width), false);
+    }
+    let letters: Vec<char> = text.chars().chain(MARQUEE_GAP.chars()).collect();
+    let at = moved % letters.len();
+    let turned: String = letters[at..].iter().chain(&letters[..at]).collect();
+    (visual(&turned, width), true)
 }
 
 /// A track's lines in the media panel, `width` cells wide: its title, after
 /// a mark for playing or paused; artist and album, if it names any; and, if
-/// its length is known, a progress bar between the time played and the
-/// length. `position` is how far in it is now.
-fn track_lines(track: &Track, position: Option<f64>, width: usize) -> Vec<Line<'static>> {
+/// its length is known, a progress bar. `position` is how far in it is now.
+/// The title, and the artist and album, go round if they are too long (see
+/// `marquee`; `step` says how far round). If both do, they move on the same
+/// steps, and rest together when the longer is at its beginning; the shorter
+/// rests wherever it then is. Also returns whether either does.
+fn track_lines(track: &Track, position: Option<f64>, width: usize, step: usize) -> (Vec<Line<'static>>, bool) {
     let dim = Style::new().add_modifier(Modifier::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let (mark, color) = if track.playing { ("▶ ", Color::Green) } else { ("‖ ", Color::Yellow) };
     let room = width.saturating_sub(2);
     let title = if track.title.is_empty() { "Untitled" } else { track.title.as_str() };
-    let mut lines = vec![Line::from(vec![
-        Span::styled(mark, Style::new().fg(color)),
-        Span::styled(visual(title, room), bold),
-    ])];
     let by: Vec<&str> = [track.artist.as_str(), &track.album].into_iter().filter(|part| !part.is_empty()).collect();
+    let by = by.join(" · ");
+    let moved = marquee_moved(step, marquee_letters(title, room).max(marquee_letters(&by, room)));
+    let (title, mut moving) = marquee(title, room, moved);
+    let mut lines = vec![Line::from(vec![Span::styled(mark, Style::new().fg(color)), Span::styled(title, bold)])];
     if !by.is_empty() {
-        lines.push(Line::styled(format!("  {}", visual(&by.join(" · "), room)), dim));
+        let (by, by_moving) = marquee(&by, room, moved);
+        moving |= by_moving;
+        lines.push(Line::styled(format!("  {by}"), dim));
     }
     if let (Some(duration), Some(position)) = (track.duration, position) {
-        let position = position.clamp(0.0, duration);
-        let (played, length) = (clock(position), clock(duration));
-        // "  played ━━━━──── length"
-        let bar = room.saturating_sub(played.len() + length.len() + 2);
-        let filled = ((position / duration) * bar as f64).round() as usize;
+        let filled = ((position.clamp(0.0, duration) / duration) * room as f64).round() as usize;
         lines.push(Line::from(vec![
-            Span::styled(format!("  {played} "), dim),
+            Span::raw("  "),
             Span::styled("━".repeat(filled), Style::new().fg(color)),
-            Span::styled("─".repeat(bar - filled), dim),
-            Span::styled(format!(" {length}"), dim),
+            Span::styled("─".repeat(room - filled), dim),
         ]));
     }
-    lines
+    (lines, moving)
 }
 
 // ---------------------------------------------------------------- cibus
@@ -1047,7 +1089,7 @@ fn draw_day(buf: &mut Buffer, area: Rect, events: &[CalendarEvent], view: &mut D
 
 /// Draws the windows, Docker, media, calendar, mail and Slack panels, with any open
 /// popup on top. `cibus` is `None` on non-working days, otherwise whether today's
-/// was used.
+/// was used. Returns whether any text on screen is going round (see `marquee`).
 #[allow(clippy::too_many_arguments)]
 fn draw(
     frame: &mut Frame,
@@ -1060,7 +1102,7 @@ fn draw(
     slack: &Slack,
     cibus: Option<bool>,
     popup: &Popup,
-) {
+) -> bool {
     let dim = Style::new().add_modifier(Modifier::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let now = now();
@@ -1078,9 +1120,12 @@ fn draw(
         Docker::Containers(containers) if !containers.is_empty() => containers.len() as u16 * 2,
         _ => 1,
     };
-    // The media panel, at the bottom, is as tall as its text plus its borders.
+    // The media panel, at the bottom, is always as tall as a whole track
+    // (title, artist and album, progress bar) plus its borders, so the panels
+    // above it stay put whatever is playing.
     // Borders and padding take four cells of a panel's width.
     let width = left.width.saturating_sub(4) as usize;
+    let mut moving = false;
     let (media_title, media_lines): (Vec<Span>, Vec<Line>) = match media {
         Media::Checking => (Vec::new(), vec![Line::styled("Checking what is playing…", dim)]),
         Media::Nothing => (Vec::new(), vec![Line::styled("Nothing is playing.", dim)]),
@@ -1090,13 +1135,15 @@ fn draw(
             let moved = if track.playing { track.fetched.elapsed().as_secs_f64() } else { 0.0 };
             let position = track.position.map(|position| position + moved);
             let app = if track.app.is_empty() { Vec::new() } else { vec![Span::styled(format!("· {} ", track.app), dim)] };
-            (app, track_lines(track, position, width))
+            let (lines, track_moving) = track_lines(track, position, width, marquee_step());
+            moving = track_moving;
+            (app, lines)
         }
     };
     let [left, docker_area, media_area] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length((docker_rows + 2).min(left.height / 2)),
-        Constraint::Length(media_lines.len() as u16 + 2),
+        Constraint::Length(MEDIA_ROWS + 2),
     ])
     .areas(left);
 
@@ -1230,7 +1277,7 @@ fn draw(
 
     // Popup: (title, lines, hint)
     let (title, lines, hint): (&str, Vec<Line>, &str) = match popup {
-        Popup::None => return,
+        Popup::None => return moving,
         Popup::Keys => (
             " Keys ",
             KEYS.iter()
@@ -1272,6 +1319,7 @@ fn draw(
     frame.render_widget(Clear, area);
     let text = Paragraph::new(lines).block(block);
     frame.render_widget(if reminder { text.centered() } else { text }, area);
+    moving
 }
 
 fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> io::Result<()> {
@@ -1311,7 +1359,10 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
         let slack = SLACK.lock().unwrap().clone();
         let docker = DOCKER.lock().unwrap().clone();
         let media = MEDIA.lock().unwrap().clone();
-        terminal.draw(|frame| draw(frame, &apps, &docker, &media, &calendar, &mut view, &mail, &slack, cibus, &popup))?;
+        let mut moving = false;
+        terminal.draw(|frame| {
+            moving = draw(frame, &apps, &docker, &media, &calendar, &mut view, &mail, &slack, cibus, &popup);
+        })?;
 
         // Wait for a key, a resize, or the refresh interval — whichever comes first.
         // Flashing panels redraw faster, to keep their flashing even.
@@ -1319,6 +1370,8 @@ fn run(terminal: &mut DefaultTerminal, interval: Duration, config: &Config) -> i
             || matches!(mail, Mail::Unread(1..))
             || slack.mentions() > 0;
         let wait = if flashing { interval.min(FLASH / 2) } else { interval };
+        // So does text going round, to keep its pace.
+        let wait = if moving { wait.min(MARQUEE) } else { wait };
         if !event::poll(wait)? {
             continue;
         }
@@ -1472,8 +1525,6 @@ mod tests {
 
     #[test]
     fn media_panel() {
-        assert_eq!(clock(187.9), "3:07");
-        assert_eq!(clock(3723.0), "1:02:03");
         let mut track = Track {
             app: "Spotify".into(),
             playing: true,
@@ -1484,21 +1535,44 @@ mod tests {
             position: Some(40.0),
             fetched: Instant::now(),
         };
-        let text = |track: &Track, position, width| -> Vec<String> {
-            track_lines(track, position, width).iter().map(Line::to_string).collect()
+        let text = |track: &Track, position, width, step| -> Vec<String> {
+            track_lines(track, position, width, step).0.iter().map(Line::to_string).collect()
         };
         assert_eq!(
-            text(&track, Some(40.0), 30),
-            ["▶ Honey Pie - Remastered 2009", "  The Beatles · The Beatles (R", "  0:40 ━━━━━───────────── 2:40"]
+            text(&track, Some(40.0), 30, 0),
+            ["▶ Honey Pie - Remastered 2009", "  The Beatles · The Beatles (R", "  ━━━━━━━─────────────────────"]
         );
         // Past the end (a stale reading) the bar is full, not longer.
-        assert_eq!(text(&track, Some(999.0), 30)[2], "  2:40 ━━━━━━━━━━━━━━━━━━ 2:40");
+        assert_eq!(text(&track, Some(999.0), 30, 0)[2], "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
         for width in [60, 30, 8, 0] {
-            assert!(track_lines(&track, Some(40.0), width).iter().all(|line| line.width() <= width.max(14)));
+            for step in 0..60 {
+                let (lines, moving) = track_lines(&track, Some(40.0), width, step);
+                assert!(lines.iter().all(|line| line.width() <= width.max(2)));
+                assert_eq!(moving, width < 60);
+            }
         }
+        // Too long for its line, text rests at its beginning, then goes
+        // round a letter a step, and comes back to where it began.
+        let letters = marquee_letters("abcdef", 4);
+        let turn = |step| marquee("abcdef", 4, marquee_moved(step, letters));
+        assert_eq!(marquee_letters("abcd", 4), 0);
+        assert_eq!(marquee("abcd", 4, 5), ("abcd".to_string(), false));
+        assert_eq!(turn(0), ("abcd".to_string(), true));
+        assert_eq!(turn(MARQUEE_REST).0, "abcd");
+        assert_eq!(turn(MARQUEE_REST + 2).0, "cdef");
+        assert_eq!(turn(MARQUEE_REST + 5).0, "f   ");
+        assert_eq!(turn(MARQUEE_REST + 12).0, " abc");
+        assert_eq!(turn(MARQUEE_REST + 13).0, "abcd");
+        assert_eq!(turn(2 * MARQUEE_REST + 13 + 2).0, "cdef");
+        // When the title and the line under it both go round, they move on
+        // the same steps and rest on the same steps.
+        let rows = |step| text(&track, Some(40.0), 20, step);
+        let moves = |row: usize| (0..300).map(|step| rows(step)[row] != rows(step + 1)[row]).collect::<Vec<_>>();
+        assert_eq!(moves(0), moves(1));
+        assert!(moves(0).contains(&true) && moves(0).contains(&false));
         // A live stream in a browser: no artist, no length.
         (track.artist, track.album, track.duration) = (String::new(), String::new(), None);
-        assert_eq!(text(&track, None, 30).len(), 1);
+        assert_eq!(text(&track, None, 30, 0).len(), 1);
     }
 
     #[test]
