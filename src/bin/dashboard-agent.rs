@@ -336,7 +336,8 @@ const CIBUS_AMOUNT: f64 = 40.0;
 /// "The workplace's share:" — the amount follows it in a receipt.
 const WORKPLACE_SHARE: &str = "השתתפות מקום העבודה:";
 
-/// "Bought on:" — the date follows it, as DD/MM/YYYY.
+/// "Bought on:" — the date follows it, as DD/MM/YYYY. A receipt for a
+/// delivery does not say; it counts for the day it was sent.
 const BOUGHT_ON: &str = "נרכש ב:";
 
 /// Must match `cibus_file` in the dashboard.
@@ -345,23 +346,111 @@ fn cibus_file() -> PathBuf {
     PathBuf::from(home).join(".cache/dashboard/cibus-used.txt")
 }
 
-/// Today's local date in the given `strftime` format.
-fn today(format: &str) -> String {
+/// The local date at `time` in the given `strftime` format.
+fn local_date(time: libc::time_t, format: &str) -> String {
     let format = std::ffi::CString::new(format).unwrap();
     let mut buf = [0u8; 64];
     unsafe {
-        let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
+        libc::localtime_r(&time, &mut tm);
         let len = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), format.as_ptr(), &tm);
         String::from_utf8_lossy(&buf[..len]).into_owned()
     }
 }
 
-/// The readable text of a raw message: quoted-printable decoded, HTML tags
-/// replaced by spaces. Rough, but enough to find a label and what follows it.
+/// Today's local date in the given `strftime` format.
+fn today(format: &str) -> String {
+    local_date(unsafe { libc::time(std::ptr::null_mut()) }, format)
+}
+
+/// The local day a raw message was sent, as DD/MM/YYYY, by its Date header
+/// (such as `Mon, 07 Dec 2026 09:59:00 +0000 (UTC)`).
+fn sent_day(source: &str) -> Option<String> {
+    // Line breaks come as osascript hands them over: any of the three kinds.
+    // The headers end at the first empty line.
+    let end = ["\r\n\r\n", "\n\n", "\r\r"].iter().filter_map(|gap| source.find(gap)).min().unwrap_or(source.len());
+    let headers = source[..end].split(['\r', '\n']);
+    let date = headers.filter_map(|line| line.split_once(':')).find(|(name, _)| name.eq_ignore_ascii_case("date"))?.1;
+    // The day of the week, if it is there, ends in a comma.
+    let mut words = date.split_whitespace().filter(|word| !word.ends_with(','));
+    let day: i32 = words.next()?.parse().ok()?;
+    let month = words.next()?.to_ascii_lowercase();
+    let month = "janfebmaraprmayjunjulaugsepoctnovdec".find(month.get(..3)?).filter(|at| at.is_multiple_of(3))? / 3;
+    let year: i32 = words.next()?.parse().ok()?;
+    let mut clock = words.next()?.split(':').map(|part| part.parse::<i32>().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next().flatten().unwrap_or(0));
+    // "+0200" is two hours ahead of UTC; a name such as "GMT" is taken as UTC.
+    let zone = words.next().and_then(|zone| zone.parse::<i64>().ok()).unwrap_or(0);
+    let ahead = (zone / 100 * 60 + zone % 100) * 60;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    (tm.tm_year, tm.tm_mon, tm.tm_mday) = (year - 1900, month as i32, day);
+    (tm.tm_hour, tm.tm_min, tm.tm_sec) = (hour, minute, second);
+    let utc = unsafe { libc::timegm(&mut tm) } - ahead as libc::time_t;
+    Some(local_date(utc, "%d/%m/%Y"))
+}
+
+/// What base64 `text` stands for; anything not base64 in it (line breaks) is
+/// passed over.
+fn base64(text: &str) -> Vec<u8> {
+    let digit = |byte: u8| match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut decoded = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut count) = (0u32, 0);
+    for digit in text.bytes().filter_map(digit) {
+        bits = bits << 6 | digit as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            decoded.push((bits >> count) as u8);
+        }
+    }
+    decoded
+}
+
+/// The readable text of a raw message: each part decoded, from base64 or
+/// quoted-printable, and HTML tags replaced by spaces. Parts in base64 that
+/// are not text (pictures) are left out. Rough, but enough to find a label
+/// and what follows it.
 fn readable(source: &str) -> String {
-    let bytes = source.as_bytes();
+    // Line breaks come as osascript hands them over: any of the three kinds.
+    let source = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut decoded = Vec::with_capacity(source.len());
+    // A part starts after a boundary line, with headers up to an empty line.
+    for part in source.split("\n--") {
+        let (headers, body) = part.split_once("\n\n").unwrap_or(("", part));
+        let headers = headers.to_ascii_lowercase();
+        if !headers.contains("content-transfer-encoding: base64") {
+            decoded.extend(quoted_printable(part));
+        } else if headers.contains("content-type: text/") {
+            decoded.extend(base64(body));
+        }
+        decoded.push(b'\n');
+    }
+    let mut text = String::new();
+    let mut in_tag = false;
+    for letter in String::from_utf8_lossy(&decoded).chars() {
+        match letter {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(letter),
+            _ => {}
+        }
+    }
+    text.replace("&nbsp;", " ")
+}
+
+/// What quoted-printable `text` stands for.
+fn quoted_printable(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
@@ -381,20 +470,7 @@ fn readable(source: &str) -> String {
             [] => unreachable!(),
         }
     }
-    let mut text = String::new();
-    let mut in_tag = false;
-    for letter in String::from_utf8_lossy(&decoded).chars() {
-        match letter {
-            '<' => in_tag = true,
-            '>' if in_tag => {
-                in_tag = false;
-                text.push(' ');
-            }
-            _ if !in_tag => text.push(letter),
-            _ => {}
-        }
-    }
-    text.replace("&nbsp;", " ")
+    decoded
 }
 
 /// The first word after `label` in `text` that starts with a digit, if it
@@ -411,13 +487,17 @@ fn value_after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
 }
 
 /// If the message is a receipt on which the workplace paid the daily amount,
-/// the day it is for, as DD/MM/YYYY.
+/// the day it is for, as DD/MM/YYYY: the day it says it was bought on, or
+/// else the day it was sent.
 fn receipt_day(source: &str) -> Option<String> {
     let text = readable(source);
     let paid: f64 = value_after(&text, WORKPLACE_SHARE)?.parse().ok()?;
-    let day = value_after(&text, BOUGHT_ON)?;
+    let day = match value_after(&text, BOUGHT_ON) {
+        Some(day) => day.to_string(),
+        None => sent_day(source)?,
+    };
     let is_date = day.len() == 10 && day.split('/').filter(|part| part.parse::<u32>().is_ok()).count() == 3;
-    (paid == CIBUS_AMOUNT && is_date).then(|| day.to_string())
+    (paid == CIBUS_AMOUNT && is_date).then_some(day)
 }
 
 /// Deals with one message from Cibus, as `MAIL_SCRIPT` lists it. A receipt
@@ -479,6 +559,49 @@ mod tests {
         )
     }
 
+    /// The parts of a real receipt for a delivery that matter: in base64,
+    /// among pictures, and with no day in it but the one it was sent on.
+    /// `workplace` is the workplace's share, itself in base64.
+    fn delivery_receipt(workplace: &str) -> String {
+        format!(
+            "Content-Type: multipart/mixed; boundary=\"=====58585==\"\r\n\
+             MIME-Version: 1.0\r\n\
+             Date: Mon, 07 Dec 2026 09:59:00 +0000 (UTC)\r\n\
+             To: someone@example.com\r\n\
+             \r\n\
+             --=====58585==\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             PGh0bWw+PGJvZHk+PHRhYmxlPjx0cj48dGQgZGlyPSJydGwiPjxzcGFuIHN0eWxlPSJmb250LXdl\r\n\
+             aWdodDo3MDAiPteU15fXmdeV15Eg15HXodeZ15HXldehINep15zXmjo8L3NwYW4+PGJyPjxzcGFu\r\n\
+             IHN0eWxlPSJjb2xvcjojZjE2NjcwIj7igqo2NS40OTwvc3Bhbj48YnI+15TXqdeq16rXpNeV16og\r\n\
+             157Xp9eV150g15TXoteR15XXk9eUOjxicj48c3BhbiBzdHlsZT0iY29sb3I6I2YxNjY3MCI+4oKq\r\n\
+             {workplace}L3NwYW4+PGJyPteU15TXqdeq16rXpNeV16og16nXnNeZOjxicj48c3BhbiBzdHlsZT0i\r\n\
+             Y29sb3I6I2YxNjY3MCI+4oKqMDwvc3Bhbj4gPGJyPtee15vXqNeY15nXoSDXlNeQ16nXqNeQ15k6\r\n\
+             PGJyPjxzcGFuIHN0eWxlPSJjb2xvcjojZjE2NjcwIj7igqoyNS40OTwvc3Bhbj48L3RkPjwvdHI+\r\n\
+             PC90YWJsZT48L2JvZHk+PC9odG1sPg==\r\n\
+             --=====58585==\r\n\
+             Content-Type: image/png\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-ID: <icon_04.png>\r\n\
+             \r\n\
+             iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6\r\n\
+             --=====58585==--\r\n"
+        )
+    }
+
+    /// Says what a message saved from Mail is taken for:
+    /// `CIBUS_SOURCE=message.eml cargo test -- --ignored --nocapture receipt_file`.
+    #[test]
+    #[ignore]
+    fn receipt_file() {
+        let path = std::env::var("CIBUS_SOURCE").expect("CIBUS_SOURCE names the file");
+        let source = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+        println!("receipt for: {:?}", receipt_day(&source));
+    }
+
     #[test]
     fn receipts() {
         assert_eq!(receipt_day(&receipt("29/11/2026", "40.00")).as_deref(), Some("29/11/2026"));
@@ -490,6 +613,18 @@ mod tests {
         assert_eq!(receipt_day(&receipt("29/11/2026", "25.00")), None);
         assert_eq!(receipt_day(&receipt("29/11/2026", "0.0")), None);
         assert_eq!(receipt_day("Subject: hello\r\n\r\nNot a receipt."), None);
+        // A delivery: in base64, and for the day it was sent ("NDAuMDA8" is
+        // "40.00<").
+        assert_eq!(base64("15DXkdeS\r\nIQ=="), "אבג!".as_bytes());
+        let source = delivery_receipt("NDAuMDA8");
+        assert_eq!(sent_day(&source).as_deref(), Some("07/12/2026"));
+        assert_eq!(receipt_day(&source).as_deref(), Some("07/12/2026"));
+        assert!(receipt_day(&source.replace("\r\n", "\n")).is_some());
+        assert!(receipt_day(&source.replace("\r\n", "\r")).is_some());
+        assert_eq!(receipt_day(&delivery_receipt("MjUuMDA8")), None);
+        // Sent late in the evening, in a zone behind UTC: the day is ours.
+        assert_eq!(sent_day("date: 7 Dec 2026 23:30 -1100\n\nHello."), Some(local_date(1796725800, "%d/%m/%Y")));
+        assert_eq!(sent_day("Subject: hello\n\nNo date."), None);
     }
 }
 
