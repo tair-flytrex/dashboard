@@ -748,6 +748,9 @@ fn load_config() -> Result<Config, String> {
 
 // ---------------------------------------------------------------- tui
 
+/// The text of the cibus panel; only its colour changes.
+const CIBUS: &str = "cibu$";
+
 /// How long Esc silences the cibus reminder.
 const SNOOZE: i64 = 10 * 60;
 
@@ -1109,10 +1112,13 @@ fn draw(
 
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(40), Constraint::Fill(1)]).areas(frame.area());
-    // The mail and Slack panels, side by side, are one line of text plus
-    // their borders.
+    // The mail, Slack and cibus panels, side by side, are one line of text
+    // plus their borders. The cibus panel is just as wide as its text, and
+    // is left out on non-working days.
     let [right, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(right);
-    let [mail_area, slack_area] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
+    let cibus_width = if cibus.is_some() { CIBUS.len() as u16 + 4 } else { 0 };
+    let [mail_area, slack_area, cibus_area] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1), Constraint::Length(cibus_width)]).areas(bottom);
 
     // The Docker panel is as tall as its text (two lines per container) plus
     // its borders, on at most half of the column.
@@ -1204,14 +1210,9 @@ fn draw(
         -1 => format!(" Yesterday · {date} "),
         _ => format!(" {date} "),
     };
-    let mut title = vec![Span::styled(day, bold)];
-    if let Some(used) = cibus {
-        let color = if used { Color::Green } else { Color::Red };
-        title.push(Span::styled("cibu$ ", bold.fg(color)));
-    }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .title(Line::from(title))
+        .title(Line::styled(day, bold))
         .title(Line::from(format!(" {} ", strftime("%H:%M:%S", now))).right_aligned())
         .padding(Padding::horizontal(1));
     let inner = block.inner(right);
@@ -1274,6 +1275,15 @@ fn draw(
         .title(Line::styled(" Slack ", bold))
         .padding(Padding::horizontal(1));
     frame.render_widget(Paragraph::new(line).block(block), slack_area);
+
+    // Cibus: green once today's was used, red until then.
+    if let Some(used) = cibus {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .style(Style::new().fg(if used { Color::Green } else { Color::Red }))
+            .padding(Padding::horizontal(1));
+        frame.render_widget(Paragraph::new(Line::styled(CIBUS, bold)).block(block), cibus_area);
+    }
 
     // Popup: (title, lines, hint)
     let (title, lines, hint): (&str, Vec<Line>, &str) = match popup {
